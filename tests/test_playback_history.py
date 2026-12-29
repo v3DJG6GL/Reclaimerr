@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import unittest
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -54,7 +55,10 @@ from backend.services.playback_history import (
     _normalize_tracearr_events,
     _playback_unavailable_reason,
     _recent_status_from,
+    _recover_tracearr_episode_identities,
     _refresh_reporting_config,
+    _refresh_tracearr_binding,
+    _tracearr_bindings,
     _upsert_events,
     completion_evidence_event_clause,
     load_active_tracearr_sources,
@@ -66,10 +70,14 @@ from backend.services.playback_history import (
 )
 from backend.services.plex import PlexService
 from backend.services.tautulli import TautulliClient
-from backend.services.tracearr import _is_supported_version, _retry_after_seconds
+from backend.services.tracearr import (
+    TracearrClient,
+    _is_supported_version,
+    _retry_after_seconds,
+)
 
 
-class PlaybackHistoryNormalizationTests(unittest.TestCase):
+class PlaybackHistoryNormalizationTests(unittest.IsolatedAsyncioTestCase):
     def test_tracearr_requires_stable_v2(self) -> None:
         self.assertTrue(_is_supported_version("2.0.0"))
         self.assertTrue(_is_supported_version("2.4.1+build.7"))
@@ -102,6 +110,163 @@ class PlaybackHistoryNormalizationTests(unittest.TestCase):
         self.assertEqual(events[0].source_username, "Alice")
         self.assertTrue(events[0].completed)
         self.assertIsNone(events[0].played_at.tzinfo)
+
+    async def test_tracearr_imported_episode_resolves_show_tmdb_without_session_ids(
+        self,
+    ) -> None:
+        row = {
+            "id": "86e066da-ba77-42d6-8806-12844dac14fa",
+            "server_id": "21e11e23-901f-4e6f-910c-8a79fb5cb557",
+            "server_type": "jellyfin",
+            "media_type": "episode",
+            "media_title": "Remission",
+            "show_title": "Berlin ER",
+            "season_number": 1,
+            "episode_number": 8,
+            "duration_ms": 1_166_000,
+            "watched": False,
+            "started_at": "2025-04-10T19:00:52.000Z",
+            "stopped_at": "2025-04-10T19:20:18.000Z",
+            "rating_key": "c6269b02fcf9df8a1b469e3dea82c232",
+            "tmdb_id": None,
+            "imdb_id": None,
+            "tvdb_id": None,
+            "media_id": "940960fa-fad0-4dab-9a8b-767449b71d8f",
+            "show_media_id": "edd9cf50-394a-4a5a-99fb-fb8e11dcac53",
+        }
+        events = _normalize_tracearr_events(
+            [row],
+            {"oliv heuss": "oliv heuss"},
+            server_id="21e11e23-901f-4e6f-910c-8a79fb5cb557",
+        )
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0].tmdb_id)
+        self.assertEqual(events[0].duration_seconds, 1166)
+        self.assertEqual(events[0].played_at, datetime(2025, 4, 10, 19, 20, 18))
+        normalized_evidence = events[0].identity_evidence
+        assert normalized_evidence is not None
+        self.assertIs(normalized_evidence["unverified"], False)
+        self.assertEqual(
+            normalized_evidence["session"],
+            {
+                "media_id": "940960fa-fad0-4dab-9a8b-767449b71d8f",
+                "show_media_id": "edd9cf50-394a-4a5a-99fb-fb8e11dcac53",
+                "season_number": 1,
+                "episode_number": 8,
+            },
+        )
+        catalog = {
+            "940960fa-fad0-4dab-9a8b-767449b71d8f": {
+                "id": "940960fa-fad0-4dab-9a8b-767449b71d8f",
+                "media_type": "episode",
+                "title": "Remission",
+                "imdb_id": "tt31152439",
+                "tmdb_id": None,
+                "tvdb_id": 10840148,
+                "show_media_id": "edd9cf50-394a-4a5a-99fb-fb8e11dcac53",
+            },
+            "edd9cf50-394a-4a5a-99fb-fb8e11dcac53": {
+                "id": "edd9cf50-394a-4a5a-99fb-fb8e11dcac53",
+                "media_type": "show",
+                "title": "Berlin ER",
+                "imdb_id": "tt28529513",
+                "tmdb_id": 239362,
+                "tvdb_id": 451585,
+            },
+        }
+        client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_media=AsyncMock(side_effect=lambda ref: catalog.get(ref))
+            ),
+        )
+        await _recover_tracearr_episode_identities(events, client)
+        self.assertEqual(events[0].tmdb_id, 239362)
+        recovered_evidence = events[0].identity_evidence
+        assert recovered_evidence is not None
+        self.assertEqual(recovered_evidence["provenance"], "tracearr_show_link")
+        self.assertIs(recovered_evidence["unverified"], False)
+        self.assertEqual(
+            recovered_evidence["verified_show_id"],
+            "edd9cf50-394a-4a5a-99fb-fb8e11dcac53",
+        )
+        # A session carrying provider ids still requires canonical corroboration.
+        conflicting = _normalize_tracearr_events(
+            [{**row, "tmdb_id": 777}],
+            {},
+            server_id="21e11e23-901f-4e6f-910c-8a79fb5cb557",
+        )
+        conflict_client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_media=AsyncMock(
+                    return_value={
+                        "id": "940960fa-fad0-4dab-9a8b-767449b71d8f",
+                        "media_type": "episode",
+                        "tmdb_id": 999,
+                        "show_media_id": "edd9cf50-394a-4a5a-99fb-fb8e11dcac53",
+                    }
+                )
+            ),
+        )
+        await _recover_tracearr_episode_identities(conflicting, conflict_client)
+        conflict_evidence = conflicting[0].identity_evidence
+        assert conflict_evidence is not None
+        self.assertTrue(conflict_evidence["conflict"])
+        self.assertIsNone(conflicting[0].tmdb_id)
+
+    async def test_tracearr_imported_movie_resolves_tmdb_from_media_link(self) -> None:
+        row = {
+            "id": "movie-chain",
+            "server_id": "server-1",
+            "server_type": "jellyfin",
+            "media_type": "movie",
+            "media_title": "Backrooms",
+            "rating_key": "stale-id",
+            "duration_ms": 3_600_000,
+            "watched": True,
+            "stopped_at": "2025-04-10T19:20:18.000Z",
+            "tmdb_id": None,
+            "media_id": "a13d920a-fd4d-4487-952d-786599d2c926",
+        }
+        events = _normalize_tracearr_events([row], {}, server_id="server-1")
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0].tmdb_id)
+        catalog = {
+            "a13d920a-fd4d-4487-952d-786599d2c926": {
+                "id": "a13d920a-fd4d-4487-952d-786599d2c926",
+                "media_type": "movie",
+                "title": "Backrooms",
+                "tmdb_id": 1083381,
+            }
+        }
+        client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_media=AsyncMock(side_effect=lambda ref: catalog.get(ref))
+            ),
+        )
+        await _recover_tracearr_episode_identities(events, client)
+        self.assertEqual(events[0].tmdb_id, 1083381)
+        recovered_evidence = events[0].identity_evidence
+        assert recovered_evidence is not None
+        self.assertEqual(recovered_evidence["provenance"], "tracearr_movie_link")
+        self.assertEqual(
+            recovered_evidence["verified_movie_id"],
+            "a13d920a-fd4d-4487-952d-786599d2c926",
+        )
+        # A media link pointing at another media type supplies no movie identity.
+        wrong_type = _normalize_tracearr_events([row], {}, server_id="server-1")
+        wrong_client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_media=AsyncMock(
+                    return_value={"media_type": "episode", "tmdb_id": 5}
+                )
+            ),
+        )
+        await _recover_tracearr_episode_identities(wrong_type, wrong_client)
+        self.assertIsNone(wrong_type[0].tmdb_id)
 
     def test_tracearr_counts_skipped_rows_by_reason(self) -> None:
         base = {
@@ -1349,6 +1514,7 @@ class PlaybackHistoryAggregateTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
             if not catalog_available:
+                assert params is not None
                 if params["X-Plex-Container-Start"]:
                     return {"MediaContainer": {}}, {}
                 return {"MediaContainer": {"Metadata": [item], "totalSize": 2}}, {}
@@ -1376,7 +1542,9 @@ class PlaybackHistoryAggregateTests(unittest.IsolatedAsyncioTestCase):
                 }
                 self.assertEqual(events["1"].tmdb_id, 202)
                 self.assertEqual(events["1"].source_item_id, "retired-movie")
-                self.assertTrue(events["2"].identity_evidence["unverified"])
+                episode_evidence = events["2"].identity_evidence
+                assert episode_evidence is not None
+                self.assertTrue(episode_evidence["unverified"])
                 self.assertIsNone(events["3"].tmdb_id)
                 self.assertEqual(events["4"].tmdb_id, 202)
 
@@ -1637,6 +1805,481 @@ class PlaybackHistoryAggregateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("old-tautulli-play", keys)
         self.assertIn("server-1:new-play", keys)
         self.assertNotIn("retired-server:stale-play", keys)
+
+    async def test_tracearr_imported_episode_show_link_links_all_ten_plays(
+        self,
+    ) -> None:
+        server_id = "21e11e23-901f-4e6f-910c-8a79fb5cb557"
+        show_media_id = "edd9cf50-394a-4a5a-99fb-fb8e11dcac53"
+        episode_media_id = "940960fa-fad0-4dab-9a8b-767449b71d8f"
+        episode_keys = {
+            3: ("2ca0f473948ec06dbf09c23542c059a8", "c329cef099cb3584d8d978ceb399c1c4"),
+            4: ("9ba256068ee4ac5a43044c065796fd7c", "f3f0c990eca8ce56350625a79919b3c6"),
+            5: ("5be20572ed64d0daa07f73efc98b06b7", "b66c0d3784c8e12425e4e7deed19f17c"),
+            6: ("1bdda383fe602e0d83ee964c8d4a2b03", "21fe0645949cd6ee1de047b7f463e050"),
+            7: ("542938f49ba03d0aa6140d44a9c915bd", "15afc4bb35751bd618ed2b984bae05c5"),
+            8: ("c6269b02fcf9df8a1b469e3dea82c232", "5958bc6f16a618042fd9b22fa8a149ea"),
+        }
+        play_specs = [
+            (3, 2830),
+            (3, 2797),
+            (4, 2840),
+            (4, 2845),
+            (5, 2754),
+            (6, 1166),
+            (7, 170),
+            (7, 615),
+            (8, 648),
+            (8, 827),
+        ]
+        final_stop = datetime(2025, 4, 10, 20, 25, 30)
+        rows = []
+        for index, (episode_number, duration) in enumerate(play_specs):
+            stopped = final_stop - timedelta(minutes=(len(play_specs) - 1 - index) * 37)
+            started = stopped - timedelta(seconds=duration)
+            rows.append(
+                {
+                    "id": f"86e066da-ba77-42d6-8806-12844dac14{index:02d}",
+                    "server_id": server_id,
+                    "server_type": "jellyfin",
+                    "media_type": "episode",
+                    "media_title": f"Episode {episode_number}",
+                    "show_title": "Berlin ER",
+                    "season_number": 1,
+                    "episode_number": episode_number,
+                    "duration_ms": duration * 1000,
+                    "watched": index < 5,
+                    "started_at": started.isoformat(timespec="seconds") + "Z",
+                    "stopped_at": stopped.isoformat(timespec="seconds") + "Z",
+                    "rating_key": episode_keys[episode_number][0],
+                    "tmdb_id": None,
+                    "imdb_id": None,
+                    "tvdb_id": None,
+                    "media_id": episode_media_id,
+                    "show_media_id": show_media_id,
+                }
+            )
+
+        async with self.sessionmaker() as db:
+            jellyfin = ServiceConfig(
+                service_type=Service.JELLYFIN,
+                base_url="http://jellyfin",
+                api_key="key",
+                enabled=True,
+                is_main=True,
+            )
+            tracearr = ServiceConfig(
+                service_type=Service.TRACEARR,
+                base_url="http://tracearr",
+                api_key="key",
+                enabled=True,
+            )
+            series = Series(title="Berlin ER", tmdb_id=239362)
+            db.add_all([jellyfin, tracearr, series])
+            await db.flush()
+            season = Season(
+                series_id=series.id,
+                season_number=1,
+                size=0,
+                episode_count=6,
+                view_count=0,
+                last_viewed_at=None,
+            )
+            db.add(season)
+            await db.flush()
+            db.add_all(
+                [
+                    Episode(
+                        season_id=season.id,
+                        episode_number=number,
+                        jellyfin_episode_id=episode_keys[number][1],
+                    )
+                    for number in episode_keys
+                ]
+            )
+            tracearr.extra_settings = {
+                "server_bindings": [
+                    {
+                        "service_config_id": jellyfin.id,
+                        "tracearr_server_id": server_id,
+                        "tracearr_server_name": "Jellyfin",
+                        "server_type": "jellyfin",
+                    }
+                ],
+                "playback_history_sync": {
+                    "bindings": {server_id: {"format_version": 3}}
+                },
+            }
+            await db.commit()
+            series_id = series.id
+            jellyfin_id = jellyfin.id
+            season_id = season.id
+
+        binding = _tracearr_bindings(tracearr)[0]
+        get_media = AsyncMock(
+            side_effect=lambda ref: (
+                {
+                    "id": show_media_id,
+                    "media_type": "show",
+                    "title": "Berlin ER",
+                    "tmdb_id": 239362,
+                }
+                if ref == show_media_id
+                else None
+            )
+        )
+        client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_users_page=AsyncMock(return_value=([], None)),
+                get_history_page=AsyncMock(return_value=(rows, None)),
+                get_media=get_media,
+            ),
+        )
+        status = await _refresh_tracearr_binding(
+            tracearr,
+            binding,
+            client,
+            movie_min_seconds=15,
+            episode_min_seconds=7,
+        )
+        self.assertTrue(status.available)
+        self.assertEqual(status.imported_events, 10)
+        get_media.assert_awaited_once_with(show_media_id)
+        async with self.sessionmaker() as db:
+            provider = await db.get(ServiceConfig, tracearr.id)
+            assert provider is not None
+            self.assertEqual(
+                playback_history._tracearr_binding_state(provider, binding)[
+                    "format_version"
+                ],
+                playback_history.TRACEARR_PLAYBACK_FORMAT_VERSION,
+            )
+
+        await rebuild_playback_history_aggregates()
+        async with self.sessionmaker() as db:
+            events = list(
+                await db.scalars(
+                    select(PlaybackHistoryEvent).order_by(PlaybackHistoryEvent.id)
+                )
+            )
+            self.assertEqual(len(events), 10)
+            self.assertTrue(all(event.tmdb_id == 239362 for event in events))
+            self.assertTrue(all(event.series_id == series_id for event in events))
+            self.assertTrue(all(event.season_id == season_id for event in events))
+            self.assertTrue(all(event.episode_id is not None for event in events))
+            self.assertTrue(
+                all(
+                    (event.identity_evidence or {}).get("provenance")
+                    == "tracearr_show_link"
+                    for event in events
+                )
+            )
+            self.assertTrue(
+                all(
+                    (event.identity_evidence or {}).get("verified_show_id")
+                    == show_media_id
+                    for event in events
+                )
+            )
+            aggregate = await db.scalar(
+                select(PlaybackHistoryAggregate).where(
+                    PlaybackHistoryAggregate.target_scope == "series",
+                    PlaybackHistoryAggregate.target_id == series_id,
+                )
+            )
+            self.assertIsNotNone(aggregate)
+            assert aggregate is not None
+            self.assertEqual(aggregate.play_count, 10)
+            self.assertEqual(aggregate.total_duration_seconds, 17492)
+            self.assertEqual(aggregate.last_activity_at, final_stop)
+            saved_series = await db.get(Series, series_id)
+            assert saved_series is not None
+            self.assertEqual(saved_series.view_count, 10)
+            self.assertEqual(saved_series.last_viewed_at, final_stop)
+            # All event/server ids remain scoped to the Jellyfin server.
+            self.assertTrue(
+                all(event.observed_service_config_id == jellyfin_id for event in events)
+            )
+
+    async def test_tracearr_imported_movie_media_link_links_existing_event(
+        self,
+    ) -> None:
+        server_id = "21e11e23-901f-4e6f-910c-8a79fb5cb557"
+        media_id = "a13d920a-fd4d-4487-952d-786599d2c926"
+        played_at = datetime(2025, 4, 10, 19, 20, 18)
+        async with self.sessionmaker() as db:
+            jellyfin = ServiceConfig(
+                service_type=Service.JELLYFIN,
+                base_url="http://jellyfin",
+                api_key="key",
+                enabled=True,
+                is_main=True,
+            )
+            tracearr = ServiceConfig(
+                service_type=Service.TRACEARR,
+                base_url="http://tracearr",
+                api_key="key",
+                enabled=True,
+            )
+            movie = Movie(title="Backrooms", tmdb_id=1233413)
+            db.add_all([jellyfin, tracearr, movie])
+            await db.flush()
+            version = MovieVersion(
+                movie_id=movie.id,
+                service=Service.JELLYFIN,
+                service_item_id="current-movie-id",
+                service_media_id="jellyfin-media",
+                library_id="jellyfin-library",
+                library_name="Movies",
+            )
+            db.add(version)
+            await db.flush()
+            tracearr.extra_settings = {
+                "server_bindings": [
+                    {
+                        "service_config_id": jellyfin.id,
+                        "tracearr_server_id": server_id,
+                        "tracearr_server_name": "Jellyfin",
+                        "server_type": "jellyfin",
+                    }
+                ]
+            }
+            db.add(
+                PlaybackHistoryEvent(
+                    source_service=Service.TRACEARR,
+                    observed_service=Service.JELLYFIN,
+                    observed_service_config_id=jellyfin.id,
+                    source_service_config_id=tracearr.id,
+                    source_event_key=f"{server_id}:movie-chain",
+                    source_item_id="stale-id",
+                    provider_media_type="movie",
+                    played_at=played_at,
+                    duration_seconds=3600,
+                    completed=True,
+                    tmdb_id=None,
+                    identity_evidence={
+                        "provenance": "tracearr_session",
+                        "unverified": False,
+                        "session": {"media_id": media_id},
+                    },
+                )
+            )
+            await db.commit()
+            movie_id = movie.id
+            version_id = version.id
+            event_id = await db.scalar(
+                select(PlaybackHistoryEvent.id).where(
+                    PlaybackHistoryEvent.source_event_key == f"{server_id}:movie-chain"
+                )
+            )
+
+        binding = _tracearr_bindings(tracearr)[0]
+        row = {
+            "id": "movie-chain",
+            "server_id": server_id,
+            "server_type": "jellyfin",
+            "media_type": "movie",
+            "media_title": "Backrooms",
+            "rating_key": "stale-id",
+            "duration_ms": 3_600_000,
+            "watched": True,
+            "started_at": "2025-04-10T18:20:18.000Z",
+            "stopped_at": "2025-04-10T19:20:18.000Z",
+            "tmdb_id": None,
+            "imdb_id": None,
+            "tvdb_id": None,
+            "media_id": media_id,
+        }
+        get_media = AsyncMock(
+            return_value={
+                "id": media_id,
+                "media_type": "movie",
+                "title": "Backrooms",
+                "tmdb_id": 1233413,
+            }
+        )
+        client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_users_page=AsyncMock(return_value=([], None)),
+                get_history_page=AsyncMock(return_value=([row], None)),
+                get_media=get_media,
+            ),
+        )
+        status = await _refresh_tracearr_binding(
+            tracearr,
+            binding,
+            client,
+            movie_min_seconds=15,
+            episode_min_seconds=7,
+        )
+        self.assertTrue(status.available)
+        get_media.assert_awaited_once_with(media_id)
+
+        await rebuild_playback_history_aggregates()
+        async with self.sessionmaker() as db:
+            event = await db.get(PlaybackHistoryEvent, event_id)
+            assert event is not None
+            self.assertEqual(event.tmdb_id, 1233413)
+            self.assertEqual(event.movie_id, movie_id)
+            movie_evidence = event.identity_evidence
+            assert movie_evidence is not None
+            self.assertEqual(movie_evidence["provenance"], "tracearr_movie_link")
+            self.assertIsNone(event.series_id)
+            aggregate = await db.scalar(
+                select(PlaybackHistoryAggregate).where(
+                    PlaybackHistoryAggregate.target_scope == "movie_version",
+                    PlaybackHistoryAggregate.target_id == version_id,
+                )
+            )
+            self.assertIsNotNone(aggregate)
+            assert aggregate is not None
+            self.assertEqual(aggregate.play_count, 1)
+            self.assertEqual(aggregate.total_duration_seconds, 3600)
+            saved_movie = await db.get(Movie, movie_id)
+            assert saved_movie is not None
+            self.assertEqual(saved_movie.view_count, 1)
+            self.assertEqual(saved_movie.last_viewed_at, played_at)
+
+    async def test_tracearr_format_version_replays_old_imported_pages(self) -> None:
+        server_id = "21e11e23-901f-4e6f-910c-8a79fb5cb557"
+        async with self.sessionmaker() as db:
+            jellyfin = ServiceConfig(
+                service_type=Service.JELLYFIN,
+                base_url="http://jellyfin",
+                api_key="key",
+                enabled=True,
+                is_main=True,
+            )
+            tracearr = ServiceConfig(
+                service_type=Service.TRACEARR,
+                base_url="http://tracearr",
+                api_key="key",
+                enabled=True,
+            )
+            movie = Movie(title="Existing", tmdb_id=100)
+            db.add_all([jellyfin, tracearr, movie])
+            await db.flush()
+            db.add(
+                MovieVersion(
+                    movie_id=movie.id,
+                    service=Service.JELLYFIN,
+                    service_item_id="current-id",
+                    service_media_id="jellyfin-media",
+                    library_id="jellyfin-library",
+                    library_name="Movies",
+                )
+            )
+            tracearr.extra_settings = {
+                "server_bindings": [
+                    {
+                        "service_config_id": jellyfin.id,
+                        "tracearr_server_id": server_id,
+                        "tracearr_server_name": "Jellyfin",
+                        "server_type": "jellyfin",
+                    }
+                ],
+                "playback_history_sync": {
+                    "bindings": {server_id: {"format_version": 3}}
+                },
+            }
+            await db.flush()
+            db.add(
+                PlaybackHistoryEvent(
+                    source_service=Service.TRACEARR,
+                    observed_service=Service.JELLYFIN,
+                    observed_service_config_id=jellyfin.id,
+                    source_service_config_id=tracearr.id,
+                    source_event_key=f"{server_id}:known",
+                    source_item_id="current-id",
+                    provider_media_type="movie",
+                    played_at=datetime(2026, 1, 1),
+                    duration_seconds=600,
+                    tmdb_id=100,
+                )
+            )
+            await db.commit()
+
+        def row(event_id: str) -> dict[str, object]:
+            return {
+                "id": event_id,
+                "server_id": server_id,
+                "server_type": "jellyfin",
+                "media_type": "movie",
+                "rating_key": "current-id",
+                "duration_ms": 600_000,
+                "watched": True,
+                "started_at": "2026-01-01T00:00:00Z",
+                "stopped_at": "2026-01-01T00:10:00Z",
+                "tmdb_id": 100,
+                "media_id": "movie-media",
+            }
+
+        binding = _tracearr_bindings(tracearr)[0]
+        replay_history_page = AsyncMock(
+            side_effect=[
+                ([row("known")], "older-page"),
+                ([row("imported-old")], None),
+            ]
+        )
+        replay_client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_users_page=AsyncMock(return_value=([], None)),
+                get_history_page=replay_history_page,
+                get_media=AsyncMock(return_value=None),
+            ),
+        )
+        replayed = await _refresh_tracearr_binding(
+            tracearr,
+            binding,
+            replay_client,
+            movie_min_seconds=15,
+            episode_min_seconds=7,
+        )
+        self.assertTrue(replayed.available)
+        self.assertEqual(replayed.imported_events, 1)
+        self.assertEqual(replay_history_page.await_count, 2)
+        self.assertIsNone(replay_history_page.await_args_list[0].kwargs.get("cursor"))
+        self.assertEqual(
+            replay_history_page.await_args_list[1].kwargs.get("cursor"),
+            "older-page",
+        )
+
+        async with self.sessionmaker() as db:
+            provider = await db.get(ServiceConfig, tracearr.id)
+            assert provider is not None
+            self.assertEqual(
+                playback_history._tracearr_binding_state(provider, binding)[
+                    "format_version"
+                ],
+                playback_history.TRACEARR_PLAYBACK_FORMAT_VERSION,
+            )
+
+        incremental_history_page = AsyncMock(
+            side_effect=[
+                ([row("known")], "older-page"),
+                ([row("imported-old")], None),
+            ]
+        )
+        incremental_client = cast(
+            TracearrClient,
+            SimpleNamespace(
+                get_users_page=AsyncMock(return_value=([], None)),
+                get_history_page=incremental_history_page,
+                get_media=AsyncMock(return_value=None),
+            ),
+        )
+        incremental = await _refresh_tracearr_binding(
+            provider,
+            binding,
+            incremental_client,
+            movie_min_seconds=15,
+            episode_min_seconds=7,
+        )
+        self.assertTrue(incremental.available)
+        self.assertEqual(incremental_history_page.await_count, 1)
 
     async def test_unmapped_event_identities_are_resolved_later(self) -> None:
         """History imported before a media sync must not stay orphaned.

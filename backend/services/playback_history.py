@@ -76,7 +76,7 @@ PLAYBACK_EVENT_FORMAT_VERSION = 3
 # 2: events resolve against the server they were observed on rather than every
 # server of that type, so retained history has to be re-resolved and rebuilt.
 PLAYBACK_AGGREGATE_FORMAT_VERSION = 2
-TRACEARR_PLAYBACK_FORMAT_VERSION = 3
+TRACEARR_PLAYBACK_FORMAT_VERSION = 5
 NATIVE_PLAYBACK_STATE_KEY = "native_playback_sync"
 NATIVE_PLAYBACK_FORMAT_VERSION = 2
 NATIVE_PLAYBACK_FIELDS = frozenset(
@@ -1142,6 +1142,24 @@ async def _recover_tracearr_episode_identities(
         return cache[ref]
 
     for event in events:
+        if event.provider_media_type == "movie":
+            if event.tmdb_id is not None:
+                continue
+            evidence = dict(event.identity_evidence or {})
+            session = cast(dict[str, object], evidence.get("session", {}))
+            ref = str(session.get("media_id") or "")
+            movie = await media(ref) if ref else None
+            if movie is None or movie.get("media_type") != "movie":
+                continue
+            event.tmdb_id = _positive_id(movie.get("tmdb_id"))
+            event.identity_evidence = {
+                **evidence,
+                "unverified": event.tmdb_id is None,
+                "provenance": "tracearr_movie_link",
+                "verified_movie_id": movie.get("id"),
+                "movie_tmdb_id": event.tmdb_id,
+            }
+            continue
         if event.provider_media_type != "episode":
             continue
         evidence = dict(event.identity_evidence or {})
@@ -1152,7 +1170,25 @@ async def _recover_tracearr_episode_identities(
             for key in ("tmdb_id", "imdb_id", "tvdb_id")
             if session.get(key)
         }
-        if not ref or not ids:
+        if not ids:
+            # Imported plays carry no provider ids on the session row; the
+            # show link the row already names is then the only identity handle.
+            show_ref = str(session.get("show_media_id") or "")
+            show = await media(show_ref) if show_ref else None
+            if show is None or show.get("media_type") != "show":
+                continue
+            event.tmdb_id = _positive_id(show.get("tmdb_id"))
+            event.identity_evidence = {
+                **evidence,
+                "unverified": event.tmdb_id is None
+                or event.season_number is None
+                or event.episode_number is None,
+                "provenance": "tracearr_show_link",
+                "verified_show_id": show.get("id"),
+                "show_tmdb_id": event.tmdb_id,
+            }
+            continue
+        if not ref:
             continue
         episode = await media(ref)
         if episode is None:
