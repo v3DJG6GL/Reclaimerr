@@ -832,7 +832,12 @@ async def _movie_watch_payloads(
     db: AsyncSession,
     context: WatchTimeContext,
     movie_ids: list[int],
-) -> dict[int, WatchTimeSummary]:
+    *,
+    include_watchers: bool = True,
+) -> tuple[
+    dict[int, WatchTimeSummary],
+    dict[int, CandidatePlaybackWatchers | None],
+]:
     versions = await _movie_version_map(db, movie_ids)
     targets: dict[int, list[PlaybackTargetKey]] = {
         movie_id: [
@@ -842,24 +847,45 @@ async def _movie_watch_payloads(
     }
     all_targets = [key for keys in targets.values() for key in keys]
     by_target = await load_watch_time_summaries(db, all_targets, context=context)
-    return {
+    watchers_by_target = (
+        await load_playback_watchers(db, all_targets) if include_watchers else {}
+    )
+    summaries = {
         movie_id: merge_watch_time_max(
             [by_target[key] for key in keys if key in by_target]
         )
         for movie_id, keys in targets.items()
     }
+    watchers = {
+        movie_id: _routable_watchers(keys, watchers_by_target)
+        for movie_id, keys in targets.items()
+    }
+    return summaries, watchers
 
 
 async def _series_watch_payloads(
     db: AsyncSession,
     context: WatchTimeContext,
     series_ids: list[int],
-) -> dict[int, WatchTimeSummary]:
+    *,
+    include_watchers: bool = True,
+) -> tuple[
+    dict[int, WatchTimeSummary],
+    dict[int, CandidatePlaybackWatchers | None],
+]:
     targets = {series_id: ("series", series_id) for series_id in series_ids}
-    summaries = await load_watch_time_summaries(
-        db, list(targets.values()), context=context
+    all_targets = list(targets.values())
+    summaries = await load_watch_time_summaries(db, all_targets, context=context)
+    watchers_by_target = (
+        await load_playback_watchers(db, all_targets) if include_watchers else {}
     )
-    return {series_id: summaries[key] for series_id, key in targets.items()}
+    return (
+        {series_id: summaries[key] for series_id, key in targets.items()},
+        {
+            series_id: _routable_watchers([key], watchers_by_target)
+            for series_id, key in targets.items()
+        },
+    )
 
 
 @router.get("/movies", response_model=PaginatedMediaResponse)
@@ -944,7 +970,9 @@ async def get_movies(
 
     # fetch status information for all movies
     movie_ids = [m.id for m in movies]
-    watch_by_movie = await _movie_watch_payloads(db, watch_context, movie_ids)
+    watch_by_movie, watchers_by_movie = await _movie_watch_payloads(
+        db, watch_context, movie_ids
+    )
     coverage_query = select(Movie.id).where(Movie.removed_at.is_(None))
     if search:
         coverage_query = coverage_query.where(Movie.title.ilike(f"%{search}%"))
@@ -954,9 +982,9 @@ async def get_movies(
         ).distinct()
     coverage_movie_ids = list((await db.scalars(coverage_query)).all())
     coverage_summaries = await _movie_watch_payloads(
-        db, watch_context, coverage_movie_ids
+        db, watch_context, coverage_movie_ids, include_watchers=False
     )
-    watch_time_coverage = coverage_from_summaries(coverage_summaries.values())
+    watch_time_coverage = coverage_from_summaries(coverage_summaries[0].values())
     origin_lookup = await load_media_origin_lookup(db, movie_ids=movie_ids)
     library_origins = await load_library_origins(db)
 
@@ -1142,6 +1170,7 @@ async def get_movies(
             "last_viewed_at": to_utc_isoformat(movie.last_viewed_at),
             "view_count": movie.view_count,
             "watch_time": watch_by_movie.get(movie.id),
+            "playback_watchers": watchers_by_movie.get(movie.id),
             "status": status,
             "added_at": to_utc_isoformat(movie.added_at),
             "arr_added_at": to_utc_isoformat(movie.arr_added_at),
@@ -1242,7 +1271,9 @@ async def get_series(
 
     # fetch status information for all series
     series_ids = [s.id for s in series_list]
-    watch_by_series = await _series_watch_payloads(db, watch_context, series_ids)
+    watch_by_series, watchers_by_series = await _series_watch_payloads(
+        db, watch_context, series_ids
+    )
     coverage_query = select(Series.id).where(Series.removed_at.is_(None))
     if search:
         coverage_query = coverage_query.where(Series.title.ilike(f"%{search}%"))
@@ -1252,9 +1283,9 @@ async def get_series(
         ).distinct()
     coverage_series_ids = list((await db.scalars(coverage_query)).all())
     coverage_summaries = await _series_watch_payloads(
-        db, watch_context, coverage_series_ids
+        db, watch_context, coverage_series_ids, include_watchers=False
     )
-    watch_time_coverage = coverage_from_summaries(coverage_summaries.values())
+    watch_time_coverage = coverage_from_summaries(coverage_summaries[0].values())
     origin_lookup = await load_media_origin_lookup(db, series_ids=series_ids)
     library_origins = await load_library_origins(db)
 
@@ -1433,6 +1464,7 @@ async def get_series(
             "last_viewed_at": to_utc_isoformat(series.last_viewed_at),
             "view_count": series.view_count,
             "watch_time": watch_by_series.get(series.id),
+            "playback_watchers": watchers_by_series.get(series.id),
             "has_hdr": series.has_hdr,
             "has_dolby_vision": series.has_dolby_vision,
             "max_video_width": series.max_video_width,

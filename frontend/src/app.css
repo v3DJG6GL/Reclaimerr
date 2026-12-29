@@ -881,6 +881,87 @@
   background: color-mix(in oklch, var(--primary) 28%, transparent);
 }
 
+.vr-watchers {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 10px;
+  margin-top: 11px;
+  padding-top: 9px;
+  border-top: 1px solid color-mix(in oklch, var(--foreground) 8%, transparent);
+}
+.vr-watchers-label {
+  font-size: 9.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+.vr-watcher-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.watcher-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 1px 7px 1px 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in oklch, var(--background) 34%, transparent);
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+.watcher-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: color-mix(in oklch, var(--watch) 19%, transparent);
+  color: var(--watch-strong);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 7.5px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+}
+.watcher-name {
+  overflow: hidden;
+  max-width: 118px;
+  text-overflow: ellipsis;
+}
+.watcher-count {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--watch-tint);
+  color: var(--watch);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 9.5px;
+  font-weight: 550;
+  line-height: 1.25;
+}
+.watcher-chip.is-more {
+  padding: 1px 8px;
+  color: var(--muted-foreground);
+  background: transparent;
+}
+.vr-no-watchers {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.vr-watchers-meta {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
 .vr-foot {
   display: flex;
   align-items: center;
@@ -941,6 +1022,20 @@
   }
   .vr-ruler-axis {
     font-size: 7.5px;
+  }
+  .vr-watchers {
+    align-items: flex-start;
+    gap: 6px;
+    margin-top: 9px;
+    padding-top: 8px;
+  }
+  .vr-watchers-meta {
+    margin-left: 0;
+    flex-basis: 100%;
+  }
+  .watcher-chip {
+    min-height: 25px;
+    font-size: 10.5px;
   }
   .vr-foot {
     margin-top: 7px;

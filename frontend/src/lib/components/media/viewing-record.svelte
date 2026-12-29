@@ -1,11 +1,15 @@
 <script lang="ts">
   import WatchTimeReadout from "$lib/components/media/watch-time-readout.svelte";
-  import type { WatchTimeSummary } from "$lib/types/shared";
+  import type {
+    CandidatePlaybackWatchers,
+    WatchTimeSummary,
+  } from "$lib/types/shared";
   import { formatDateToLocaleString } from "$lib/utils/date";
   import {
     watchTimeProviderLabel,
     watchTimeSyncedLabel,
   } from "$lib/utils/watch-time";
+  import Check from "@lucide/svelte/icons/check";
   import ExternalLink from "@lucide/svelte/icons/external-link";
   import HelpCircle from "@lucide/svelte/icons/circle-help";
   import Settings2 from "@lucide/svelte/icons/settings-2";
@@ -14,11 +18,18 @@
     summary: WatchTimeSummary | null | undefined;
     viewCount: number;
     lastViewedAt: string | null;
+    watchers?: CandidatePlaybackWatchers | null;
     /** Media-server service keys for precise setup copy: plex, jellyfin, emby. */
     serviceTypes?: string[];
   }
 
-  let { summary, viewCount, lastViewedAt, serviceTypes = [] }: Props = $props();
+  let {
+    summary,
+    viewCount,
+    lastViewedAt,
+    watchers,
+    serviceTypes = [],
+  }: Props = $props();
 
   const unavailable = $derived(!summary || summary.state === "unavailable");
   const seconds = $derived(summary?.seconds ?? null);
@@ -66,6 +77,43 @@
         return "No playback history";
     }
   });
+
+  const MAX_CHIPS = 5;
+  const users = $derived(watchers?.users ?? []);
+  const shownUsers = $derived(users.slice(0, MAX_CHIPS));
+  const hiddenUsers = $derived(users.slice(MAX_CHIPS));
+  const unnamedCount = $derived(
+    Math.max(0, (watchers?.user_count ?? 0) - users.length),
+  );
+  const hiddenTitle = $derived(
+    hiddenUsers
+      .map((user) =>
+        user.play_count == null
+          ? user.name
+          : `${user.name} (${user.play_count})`,
+      )
+      .join(", "),
+  );
+
+  function initials(name: string): string {
+    const words = name.trim().split(/\s+/).filter(Boolean);
+    const letters =
+      words.length > 1 ? [words[0][0], words.at(-1)?.[0]] : [name[0]];
+    return letters.filter(Boolean).join("").toUpperCase().slice(0, 2) || "?";
+  }
+
+  function chipTitle(index: number): string | undefined {
+    const user = shownUsers[index];
+    if (!user) return undefined;
+    const last = user.last_activity_at
+      ? `Last played ${formatDateToLocaleString(user.last_activity_at)}`
+      : null;
+    const count =
+      user.play_count == null
+        ? "Marked watched on the media server"
+        : `${user.play_count} recorded ${user.play_count === 1 ? "play" : "plays"}`;
+    return last ? `${count} · ${last}` : count;
+  }
 </script>
 
 <section
@@ -191,6 +239,58 @@
       </div>
     </div>
   {/if}
+
+  <div class="vr-watchers">
+    <span class="vr-watchers-label">Watched by</span>
+    <div class="vr-watcher-list">
+      {#each shownUsers as user, index (user.name)}
+        <span class="watcher-chip" title={chipTitle(index)}>
+          <span class="watcher-avatar" aria-hidden="true">
+            {initials(user.name)}
+          </span>
+          <span class="watcher-name">{user.name}</span>
+          {#if user.play_count != null && user.play_count > 0}
+            <span class="watcher-count">
+              {user.play_count}<span class="sr-only"> recorded plays</span>
+            </span>
+          {:else}
+            <Check class="size-3 text-[var(--watch)]" aria-hidden="true" />
+            <span class="sr-only">marked watched on the media server</span>
+          {/if}
+        </span>
+      {/each}
+      {#if hiddenUsers.length > 0}
+        <span class="watcher-chip is-more" title={hiddenTitle}>
+          +{hiddenUsers.length} more
+        </span>
+      {/if}
+      {#if unnamedCount > 0}
+        <span
+          class="watcher-chip is-more"
+          title="Plays recorded without a username"
+        >
+          +{unnamedCount} unnamed
+        </span>
+      {/if}
+      {#if shownUsers.length === 0 && unnamedCount === 0}
+        <span class="vr-no-watchers">
+          {unavailable
+            ? "No named watchers in current media-server state"
+            : "No named viewers in recorded history"}
+        </span>
+      {/if}
+    </div>
+    {#if watchers && watchers.play_count > 0 && !unavailable}
+      <span class="vr-watchers-meta">
+        {watchers.play_count}
+        {watchers.play_count === 1 ? "play" : "plays"}
+        {#if watchers.user_count > 0}
+          · {watchers.user_count}
+          {watchers.user_count === 1 ? "viewer" : "viewers"}
+        {/if}
+      </span>
+    {/if}
+  </div>
 
   {#if !unavailable}
     <div class="vr-foot">

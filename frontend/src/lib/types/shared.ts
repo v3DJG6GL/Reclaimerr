@@ -940,6 +940,7 @@ export interface MovieWithStatus {
   last_viewed_at: string | null;
   view_count: number;
   watch_time?: WatchTimeSummary | null;
+  playback_watchers?: CandidatePlaybackWatchers | null;
   status: MediaStatusInfo;
   added_at: string | null;
   arr_added_at: string | null;
@@ -1007,6 +1008,7 @@ export interface SeriesWithStatus {
   last_viewed_at: string | null;
   view_count: number;
   watch_time?: WatchTimeSummary | null;
+  playback_watchers?: CandidatePlaybackWatchers | null;
   status: MediaStatusInfo;
   has_season_candidates: boolean;
   library_season_count: number;

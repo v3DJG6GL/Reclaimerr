@@ -509,6 +509,7 @@ class MovieWithStatus(BaseModel):
     last_viewed_at: str | None
     view_count: int
     watch_time: WatchTimeSummary | None = None
+    playback_watchers: CandidatePlaybackWatchers | None = None
 
     # status
     status: MediaStatusInfo
@@ -594,6 +595,7 @@ class SeriesWithStatus(BaseModel):
     last_viewed_at: str | None
     view_count: int
     watch_time: WatchTimeSummary | None = None
+    playback_watchers: CandidatePlaybackWatchers | None = None
     # aggregate media signals
     has_hdr: bool | None = None
     has_dolby_vision: bool | None = None

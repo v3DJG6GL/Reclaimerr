@@ -276,6 +276,10 @@ def test_movies_media_sort_and_summary_fields() -> None:
             assert desc.items[0].watch_time is not None
             assert desc.items[0].watch_time.seconds == 5400  # max across 2 versions
             assert desc.items[0].watch_time.recorded_plays == 12
+            assert [u.name for u in desc.items[0].playback_watchers.users] == [
+                "alice",
+                "bob",
+            ]
             assert desc.items[1].watch_time.state == "unplayed"
             assert desc.items[1].watch_time.seconds == 0
             assert desc.watch_time_coverage.recorded == 1
@@ -317,6 +321,8 @@ def test_series_media_sort_and_watchers() -> None:
             assert item.watch_time.seconds == 7200
             assert item.watch_time.recorded_plays == 4
             assert item.watch_time.providers[0].label == "Tautulli"
+            assert item.playback_watchers is not None
+            assert item.playback_watchers.user_count == 2
         await engine.dispose()
 
     asyncio.run(run())

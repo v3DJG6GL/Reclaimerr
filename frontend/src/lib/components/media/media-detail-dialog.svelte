@@ -524,6 +524,7 @@
               summary={media.watch_time}
               viewCount={media.view_count}
               lastViewedAt={media.last_viewed_at}
+              watchers={media.playback_watchers}
               {serviceTypes}
             />
 
