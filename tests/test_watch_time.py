@@ -482,6 +482,202 @@ def test_never_synced_and_stale_provider_states() -> None:
     asyncio.run(run())
 
 
+def test_tracearr_binding_sync_state_provides_watch_time() -> None:
+    async def run() -> None:
+        engine = await _engine()
+        maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+        async with maker() as db:
+            jellyfin = ServiceConfig(
+                service_type=Service.JELLYFIN,
+                name="Jellyfin",
+                base_url="http://jf",
+                api_key="x",
+                enabled=True,
+                is_main=True,
+                extra_settings={"playback_history_provider": "tracearr"},
+            )
+            db.add(jellyfin)
+            await db.flush()
+            remote_id = "21e11e23-901f-4e6f-910c-8a79fb5cb557"
+            sync_time = "2026-12-29T09:46:12.614871"
+            db.add(
+                ServiceConfig(
+                    service_type=Service.TRACEARR,
+                    name="Tracearr",
+                    base_url="http://tracearr",
+                    api_key="x",
+                    enabled=True,
+                    extra_settings={
+                        "server_bindings": [
+                            {
+                                "service_config_id": jellyfin.id,
+                                "server_type": "jellyfin",
+                                "tracearr_server_id": remote_id,
+                            }
+                        ],
+                        "playback_history_sync": {
+                            "provider": "tracearr",
+                            "bindings": {
+                                remote_id: {
+                                    "available": True,
+                                    "last_attempt_at": sync_time,
+                                    "last_success_at": sync_time,
+                                    "last_error": None,
+                                    "format_version": 5,
+                                    "observed_service": "jellyfin",
+                                    "service_config_id": jellyfin.id,
+                                }
+                            },
+                        },
+                    },
+                )
+            )
+            movie = Movie(title="Recorded", tmdb_id=1, size=10)
+            db.add(movie)
+            await db.flush()
+            version = MovieVersion(
+                movie_id=movie.id,
+                service=Service.JELLYFIN,
+                service_item_id="m1",
+                service_media_id="v1",
+                library_id="movies",
+                library_name="Movies",
+                size=10,
+            )
+            db.add(version)
+            await db.flush()
+            db.add(
+                PlaybackHistoryAggregate(
+                    target_scope="movie_version",
+                    target_id=version.id,
+                    media_type=MediaType.MOVIE,
+                    play_count=3,
+                    total_duration_seconds=5400,
+                )
+            )
+            await db.commit()
+
+            response = await get_movies(
+                _admin(),
+                db,
+                page=1,
+                per_page=25,
+                sort_by="watch_time",
+                sort_order="desc",
+                search=None,
+                candidates_only=False,
+            )
+            item = response.items[0]
+            assert item.watch_time is not None
+            assert item.watch_time.state == "recorded"
+            assert item.watch_time.seconds == 5400
+            assert item.watch_time.recorded_plays == 3
+            assert item.watch_time.unavailable_reason is None
+            assert item.watch_time.providers[0].key == "tracearr"
+            assert item.watch_time.providers[0].label == "Tracearr"
+            assert item.watch_time.synced_at is not None
+            assert item.watch_time.synced_at.startswith("2026-12-29T09:46:12")
+            assert response.watch_time_coverage.recorded == 1
+            assert response.watch_time_coverage.unavailable == 0
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_tracearr_binding_failure_keeps_stored_total_stale() -> None:
+    async def run() -> None:
+        engine = await _engine()
+        maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+        async with maker() as db:
+            jellyfin = ServiceConfig(
+                service_type=Service.JELLYFIN,
+                name="Jellyfin",
+                base_url="http://jf",
+                api_key="x",
+                enabled=True,
+                is_main=True,
+                extra_settings={"playback_history_provider": "tracearr"},
+            )
+            db.add(jellyfin)
+            await db.flush()
+            remote_id = "21e11e23-901f-4e6f-910c-8a79fb5cb557"
+            db.add(
+                ServiceConfig(
+                    service_type=Service.TRACEARR,
+                    name="Tracearr",
+                    base_url="http://tracearr",
+                    api_key="x",
+                    enabled=True,
+                    extra_settings={
+                        "server_bindings": [
+                            {
+                                "service_config_id": jellyfin.id,
+                                "server_type": "jellyfin",
+                                "tracearr_server_id": remote_id,
+                            }
+                        ],
+                        "playback_history_sync": {
+                            "provider": "tracearr",
+                            "bindings": {
+                                remote_id: {
+                                    "available": False,
+                                    "last_attempt_at": "2026-12-29T10:00:00",
+                                    "last_success_at": "2026-12-28T21:00:00",
+                                    "last_error": "HTTP 503 from Tracearr",
+                                    "observed_service": "jellyfin",
+                                    "service_config_id": jellyfin.id,
+                                }
+                            },
+                        },
+                    },
+                )
+            )
+            movie = Movie(title="Recorded", tmdb_id=1, size=10)
+            db.add(movie)
+            await db.flush()
+            version = MovieVersion(
+                movie_id=movie.id,
+                service=Service.JELLYFIN,
+                service_item_id="m1",
+                service_media_id="v1",
+                library_id="movies",
+                library_name="Movies",
+                size=10,
+            )
+            db.add(version)
+            await db.flush()
+            db.add(
+                PlaybackHistoryAggregate(
+                    target_scope="movie_version",
+                    target_id=version.id,
+                    media_type=MediaType.MOVIE,
+                    play_count=1,
+                    total_duration_seconds=1800,
+                )
+            )
+            await db.commit()
+
+            response = await get_movies(
+                _admin(),
+                db,
+                page=1,
+                per_page=25,
+                sort_by="watch_time",
+                sort_order="desc",
+                search=None,
+                candidates_only=False,
+            )
+            item = response.items[0]
+            assert item.watch_time is not None
+            assert item.watch_time.seconds == 1800
+            assert item.watch_time.stale is True
+            assert item.watch_time.sync_error == "HTTP 503 from Tracearr"
+            assert item.watch_time.providers[0].stale is True
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
 def test_merge_rules_do_not_double_count() -> None:
     def summary(seconds: int, plays: int, label: str = "Tautulli") -> WatchTimeSummary:
         return WatchTimeSummary(

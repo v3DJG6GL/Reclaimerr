@@ -93,19 +93,47 @@ def _provider_base_label(source: HistorySource) -> str:
     )
 
 
+def _source_state(source: HistorySource, state: dict[str, object]) -> dict[str, object]:
+    """Return the sync state belonging to this selected source.
+
+    Tautulli and Playback Reporting keep one top-level state on their config.
+    A Tracearr config fronts several media servers through bindings, so each
+    server's sync facts live under its remote server id instead.
+    """
+
+    if source.provider is None:
+        return {}
+    state_provider = str(state.get("provider") or "").strip().lower()
+    if state_provider and state_provider != source.provider.value:
+        # A state left from a previously selected provider is not this source.
+        return {}
+    if source.remote_server_id is not None:
+        bindings = state.get("bindings")
+        if isinstance(bindings, dict):
+            binding = bindings.get(source.remote_server_id)
+            if not isinstance(binding, dict):
+                return {}
+            binding_observed = (
+                str(binding.get("observed_service") or "").strip().lower()
+            )
+            if binding_observed and binding_observed != source.server_service.value:
+                return {}
+            binding_config_id = _parse_int(binding.get("service_config_id"))
+            if binding_config_id is not None and binding_config_id != source.server_id:
+                return {}
+            return dict(binding)
+    observed_config_id = _parse_int(state.get("observed_config_id"))
+    if observed_config_id is not None and observed_config_id != source.server_id:
+        return {}
+    return state
+
+
 def _config_availability(
     source: HistorySource, config: ServiceConfig | None
 ) -> _ServerAvailability:
     if source.error is not None or source.provider is None or config is None:
         return _ServerAvailability("no_provider")
-    state = _state_from(config)
-    state_provider = str(state.get("provider") or "").strip().lower()
-    if state_provider and state_provider != source.provider.value:
-        # A state left from a previously selected provider is not this source.
-        state = {}
-    observed_config_id = _parse_int(state.get("observed_config_id"))
-    if observed_config_id is not None and observed_config_id != source.server_id:
-        state = {}
+    state = _source_state(source, _state_from(config))
     last_success = _parse_datetime(state.get("last_success_at"))
     last_attempt = _parse_datetime(state.get("last_attempt_at"))
     available = state.get("available") is True
