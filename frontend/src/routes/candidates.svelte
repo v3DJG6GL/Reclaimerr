@@ -58,7 +58,11 @@
     MovieGroupRow,
     SeriesGroupRow,
   } from "$lib/components/candidates/view-types";
-  import { groupEntries } from "$lib/components/candidates/view-utils";
+  import {
+    groupEntries,
+    mergeWatchTimeForEntries,
+  } from "$lib/components/candidates/view-utils";
+  import { formatWatchTime } from "$lib/utils/watch-time";
 
   interface CandidateOperationQueuedResponse {
     job_id: number | null;
@@ -83,6 +87,7 @@
     { value: "estimated_space_bytes", label: "Size" },
     { value: "last_viewed_at", label: "Last viewed" },
     { value: "view_count", label: "Watch count" },
+    { value: "watch_time", label: "Watch time" },
     { value: "added_at", label: "Date added" },
     { value: "tmdb_rating", label: "TMDB rating" },
     { value: "imdb_rating", label: "IMDb rating" },
@@ -150,6 +155,35 @@
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let abortController: AbortController | null = null;
   let mounted = $state(false);
+  let liveMessage = $state("");
+
+  const watchTimeMode = $derived(sortBy === "watch_time");
+  const watchTimeCoverage = $derived(data?.watch_time_coverage ?? null);
+  const coverageReadout = $derived.by(() => {
+    if (!watchTimeCoverage) return "";
+    const total =
+      watchTimeCoverage.recorded +
+      watchTimeCoverage.unplayed +
+      watchTimeCoverage.unavailable;
+    const parts: string[] = [];
+    if (watchTimeCoverage.unavailable > 0) {
+      parts.push(
+        `${watchTimeCoverage.unavailable} of ${total} candidates ${watchTimeCoverage.unavailable === 1 ? "has" : "have"} no recorded watch time and ${watchTimeCoverage.unavailable === 1 ? "sorts" : "sort"} last`,
+      );
+    }
+    if (watchTimeCoverage.unplayed > 0) {
+      parts.push(
+        `${watchTimeCoverage.unplayed} ${watchTimeCoverage.unplayed === 1 ? "has" : "have"} no plays yet`,
+      );
+    }
+    return parts.join(" · ");
+  });
+  const coverageFullyMissing = $derived(
+    !!watchTimeCoverage &&
+      watchTimeCoverage.recorded === 0 &&
+      watchTimeCoverage.unplayed === 0 &&
+      watchTimeCoverage.unavailable > 0,
+  );
 
   // which group rows are expanded (keyed by media_id)
   let expandedGroups = $state<Set<number>>(new Set());
@@ -348,6 +382,18 @@
     return result;
   });
 
+  const maxWatchSeconds = $derived.by(() => {
+    let maximum = 1;
+    for (const row of displayRows()) {
+      const summary =
+        row.kind === "flat"
+          ? row.entry.watch_time
+          : mergeWatchTimeForEntries(groupEntries(row));
+      maximum = Math.max(maximum, summary?.seconds ?? 0);
+    }
+    return maximum;
+  });
+
   const movieRows = $derived(
     displayRows().filter(
       (row): row is FlatRow | MovieGroupRow =>
@@ -474,12 +520,25 @@
         return;
       }
       data = response;
+      if (sortBy === "watch_time") {
+        const orderLabel =
+          sortOrder === "desc"
+            ? "most watch time first"
+            : "least watch time first";
+        const cov = response.watch_time_coverage;
+        liveMessage = `Sorted by watch time, ${orderLabel}. ${response.total} results.${cov?.unavailable ? ` ${cov.unavailable} not recorded, sorted last.` : ""}`;
+      }
     } catch (e: any) {
       if (e instanceof DOMException && e.name === "AbortError") return;
       error = e.message ?? "Failed to load candidates.";
     } finally {
       if (!signal.aborted) loading = false;
     }
+  };
+
+  const toggleWatchTimeSort = () => {
+    sortBy = "watch_time";
+    sortOrder = sortOrder === "desc" ? "asc" : "desc";
   };
 
   const handleSearch = (event: Event) => {
@@ -1609,7 +1668,14 @@
             </Select.Content>
           </Select.Root>
 
-          <Select.Root type="single" bind:value={sortBy}>
+          <Select.Root
+            type="single"
+            value={sortBy}
+            onValueChange={(value) => {
+              sortBy = value as CandidateSortBy;
+              if (value === "watch_time") sortOrder = "desc";
+            }}
+          >
             <Select.Trigger class="flex-1 bg-card text-card-foreground">
               {sortByOptions.find((o) => o.value === sortBy)?.label}
             </Select.Trigger>
@@ -1628,22 +1694,28 @@
 
           <Select.Root type="single" bind:value={sortOrder}>
             <Select.Trigger class="flex-1 bg-card text-card-foreground">
-              {sortOrder === "asc" ? "Ascending" : "Descending"}
+              {watchTimeMode
+                ? sortOrder === "desc"
+                  ? "Most watch time"
+                  : "Least watch time"
+                : sortOrder === "asc"
+                  ? "Ascending"
+                  : "Descending"}
             </Select.Trigger>
             <Select.Content class="bg-card">
               <Select.Item
                 value="asc"
-                label="Ascending"
+                label={watchTimeMode ? "Least watch time" : "Ascending"}
                 class="text-card-foreground"
               >
-                Ascending
+                {watchTimeMode ? "Least watch time" : "Ascending"}
               </Select.Item>
               <Select.Item
                 value="desc"
-                label="Descending"
+                label={watchTimeMode ? "Most watch time" : "Descending"}
                 class="text-card-foreground"
               >
-                Descending
+                {watchTimeMode ? "Most watch time" : "Descending"}
               </Select.Item>
             </Select.Content>
           </Select.Root>
@@ -1706,6 +1778,51 @@
         </div>
       </div>
     </div>
+
+    {#if watchTimeMode && !loading && !error}
+      <div class="watch-sort-state" data-testid="watch-time-coverage">
+        <div class="watch-sort-state__left">
+          <span class="watch-sort-state__dot" aria-hidden="true"></span>
+          {#if coverageFullyMissing}
+            <span>
+              <strong>No candidates have recorded watch time yet.</strong>
+              Watch time comes from imported playback history.
+              <a class="watch-sort-state__link" href="#/settings">
+                Set up playback history
+              </a>
+            </span>
+          {:else}
+            <span>
+              {coverageReadout}
+              {#if watchTimeCoverage && watchTimeCoverage.recorded > 0}
+                &nbsp;·&nbsp; <a
+                  class="watch-sort-state__link"
+                  href="#/settings"
+                >
+                  Set up playback history
+                </a>{/if}
+            </span>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="watch-sort-trigger"
+          onclick={toggleWatchTimeSort}
+          aria-label={sortOrder === "desc"
+            ? "Watch time, most watch time first. Activate for least watch time first."
+            : "Watch time, least watch time first. Activate for most watch time first."}
+        >
+          <span>Watch time</span>
+          <span class="watch-sort-trigger__direction">
+            {sortOrder === "desc" ? "↓" : "↑"}
+          </span>
+          <span class="watch-sort-trigger__label">
+            {sortOrder === "desc" ? "Most first" : "Least first"}
+          </span>
+        </button>
+      </div>
+      <p class="sr-only" aria-live="polite" aria-atomic="true">{liveMessage}</p>
+    {/if}
 
     <!-- page level selection control -->
     {#if canBulkSelect && !loading && selectableOnPageCount > 0}
@@ -1887,6 +2004,7 @@
           {moveEnabled}
           {formatDate}
           {groupTotalBytes}
+          {maxWatchSeconds}
         />
       {:else if mediaFilter === MediaType.Movie}
         <MovieCandidatesView
@@ -1908,6 +2026,7 @@
           {moveEnabled}
           {formatDate}
           groupTotalBytes={movieGroupTotalBytes}
+          {maxWatchSeconds}
         />
       {:else}
         <SeriesCandidatesView
@@ -1929,6 +2048,7 @@
           {moveEnabled}
           {formatDate}
           groupTotalBytes={seriesGroupTotalBytes}
+          {maxWatchSeconds}
         />
       {/if}
     </div>

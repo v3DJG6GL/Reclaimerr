@@ -841,6 +841,36 @@ export interface MediaStatusInfo {
   delete_request_reason: string | null;
 }
 
+export type WatchTimeState = "recorded" | "unplayed" | "unavailable";
+export type WatchTimeUnavailableReason =
+  "no_provider" | "never_synced" | "sync_failed" | "unmapped";
+
+export interface WatchTimeProvider {
+  key: string;
+  label: string;
+  config_id: number;
+  synced_at: string | null;
+  stale: boolean;
+}
+
+export interface WatchTimeSummary {
+  seconds: number | null;
+  recorded_plays: number | null;
+  state: WatchTimeState;
+  unavailable_reason: WatchTimeUnavailableReason | null;
+  providers: WatchTimeProvider[];
+  synced_at: string | null;
+  stale: boolean;
+  sync_error: string | null;
+}
+
+export interface WatchTimeCoverage {
+  recorded: number;
+  unplayed: number;
+  unavailable: number;
+  unavailable_reasons: Record<string, number>;
+}
+
 export interface MovieVersion {
   id: number;
   service: string;
@@ -909,6 +939,7 @@ export interface MovieWithStatus {
   tagline: string | null;
   last_viewed_at: string | null;
   view_count: number;
+  watch_time?: WatchTimeSummary | null;
   status: MediaStatusInfo;
   added_at: string | null;
   arr_added_at: string | null;
@@ -975,6 +1006,7 @@ export interface SeriesWithStatus {
   tagline: string | null;
   last_viewed_at: string | null;
   view_count: number;
+  watch_time?: WatchTimeSummary | null;
   status: MediaStatusInfo;
   has_season_candidates: boolean;
   library_season_count: number;
@@ -1044,6 +1076,7 @@ export interface PaginatedResponse<T> {
   page: number;
   per_page: number;
   total_pages: number;
+  watch_time_coverage?: WatchTimeCoverage | null;
 }
 
 export interface DuplicateFile {
@@ -1376,6 +1409,7 @@ export interface ReclaimCandidateEntry {
   media_arr_added_at: string | null;
   media_last_viewed_at: string | null;
   media_view_count: number | null;
+  watch_time?: WatchTimeSummary | null;
   playback_watchers?: CandidatePlaybackWatchers | null;
   arr_refs: ArrRef[];
   arr_tags: string[];

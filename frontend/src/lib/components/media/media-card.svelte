@@ -17,6 +17,10 @@
   } from "$lib/types/shared";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import Badge from "$lib/components/ui/badge/badge.svelte";
+  import WatchTimeReadout from "$lib/components/media/watch-time-readout.svelte";
+  import WatchLedger from "$lib/components/media/watch-ledger.svelte";
+  import Clock from "@lucide/svelte/icons/clock";
+  import { formatWatchTime, formatWatchTimeExact } from "$lib/utils/watch-time";
 
   const TMDB_POSTER_WIDTH = 500;
 
@@ -24,6 +28,8 @@
     media: MediaItem;
     mediaType: MediaType;
     showMediaType?: boolean;
+    watchTimeMode?: boolean;
+    maxWatchSeconds?: number;
     onRequestException?: (media: MediaItem) => void;
     onRequestDelete?: (media: MediaItem) => void;
     onViewDetails?: (media: MediaItem) => void;
@@ -33,10 +39,29 @@
     media,
     mediaType,
     showMediaType = false,
+    watchTimeMode = false,
+    maxWatchSeconds = 1,
     onRequestException,
     onRequestDelete,
     onViewDetails,
   }: Props = $props();
+
+  const watch = $derived(media.watch_time ?? null);
+  const watchUnavailable = $derived(!watch || watch.state === "unavailable");
+  const watchPlaysLabel = $derived(
+    watchUnavailable
+      ? `${media.view_count} ${media.view_count === 1 ? "view" : "views"} on server`
+      : watch?.state === "unplayed" || !watch?.recorded_plays
+        ? "No plays"
+        : `${watch.recorded_plays} ${watch.recorded_plays === 1 ? "play" : "plays"}`,
+  );
+  const exactPlayLabel = $derived(
+    watchUnavailable
+      ? "Not recorded"
+      : watch?.seconds
+        ? `${formatWatchTime(watch.seconds)} recorded`
+        : "0m recorded",
+  );
 
   // border based on media type
   const borderColor = $derived.by(() => {
@@ -55,6 +80,7 @@
   let mediaCountSize = $state("text-xs");
 
   let isHovered = $state(false);
+  let isFocused = $state(false);
   let menuOpen = $state(false);
   const canRequestExceptions = $derived(
     $auth.user?.role === "admin" ||
@@ -116,10 +142,16 @@
 </script>
 
 <div
-  class="group relative"
+  class="watch-tile group relative"
   bind:this={cardEl}
   onmouseenter={() => (isHovered = true)}
   onmouseleave={() => (isHovered = false)}
+  onfocusin={() => (isFocused = true)}
+  onfocusout={(event) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      isFocused = false;
+    }
+  }}
   role="contentinfo"
 >
   <!-- main card -->
@@ -262,8 +294,8 @@
       {/if}
     </div>
 
-    <!-- hover overlay -->
-    {#if isHovered || menuOpen}
+    <!-- hover / keyboard-focus overlay -->
+    {#if isHovered || isFocused || menuOpen}
       {@const canRequestProtection =
         canRequestExceptions &&
         !media.status.is_protected &&
@@ -276,6 +308,29 @@
         class="absolute inset-0 bg-linear-to-t from-black/50 via-black/75
           to-black/50 flex flex-col justify-end p-4 transition-opacity duration-200"
       >
+        <!-- recorded watch time, exact figure in title attribute -->
+        <div
+          class="mb-2 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-gray-100"
+          title={watch?.seconds != null
+            ? `Exactly ${formatWatchTimeExact(watch.seconds)} recorded across all viewers`
+            : undefined}
+        >
+          {#if !watchUnavailable && watch}
+            <Clock
+              class="size-3 text-[var(--watch-strong)]"
+              aria-hidden="true"
+            />
+            <span class="font-mono font-semibold text-[var(--watch-strong)]">
+              {formatWatchTime(watch.seconds ?? 0)}
+            </span>
+            <span class="text-gray-300">
+              {watch.recorded_plays ?? 0}
+              {(watch.recorded_plays ?? 0) === 1 ? "play" : "plays"} · all viewers
+            </span>
+          {:else}
+            <span class="font-medium">{exactPlayLabel}</span>
+          {/if}
+        </div>
         <!-- title and year -->
         <div class="text-left mb-3">
           <h3 class="text-base font-semibold text-white line-clamp-2 mb-1">
@@ -336,4 +391,28 @@
       </div>
     {/if}
   </div>
+  {#if watchTimeMode}
+    <div class="watch-caption mt-2" data-testid="watch-caption">
+      <div class="watch-caption__title">
+        <span class="watch-caption__name" title={media.title}>
+          {media.title}
+        </span>
+        <span class="watch-caption__year">{media.year ?? ""}</span>
+      </div>
+      <div class="watch-caption__read">
+        <WatchTimeReadout summary={watch} variant="caption" />
+        <span class="watch-caption__plays">{watchPlaysLabel}</span>
+      </div>
+      <WatchLedger
+        seconds={watchUnavailable ? null : (watch?.seconds ?? 0)}
+        maxSeconds={maxWatchSeconds}
+        variant="caption"
+      />
+      {#if watchUnavailable}
+        <span class="watch-caption__note">
+          Watch time not tracked for this copy
+        </span>
+      {/if}
+    </div>
+  {/if}
 </div>

@@ -77,6 +77,8 @@ These require **Manage users** permission and use the same request/response cont
 
 ## Media And Reclaim Flow
 
+- `GET /api/media/movies`
+- `GET /api/media/series`
 - `GET /api/media/candidates`
 - `GET /api/media/candidates/rules`
 - `GET /api/media/candidates/presence`
@@ -87,6 +89,8 @@ These require **Manage users** permission and use the same request/response cont
 - `POST /api/media/reclaim-history/{history_id}/re-add`
 
 The candidate list accepts `rule_id` to match exact membership in a candidate's `matched_rule_ids` array. The candidate rule-options endpoint returns enabled and disabled cleanup-candidate rules available to users with Candidates-page access; protection-only rules are omitted.
+
+Movies, series, and candidates accept `sort_by=watch_time`; `sort_order=desc` means most watch time first and `asc` means least watched (known zero first, unknown last in both directions). Responses include `watch_time` on each item and `watch_time_coverage` on the page. `watch_time.seconds` is recorded imported-history playback time: `null` means unavailable (see `unavailable_reason`), while `0` is a measured, unplayed value; `recorded_plays` counts imported sessions. Native `view_count` remains a separate media-server fact. Movie versions share one movie history and take its maximum; series groups read a whole-series total once or sum non-overlapping season scopes. Candidates keep `watch_time` per row, so grouped totals are merged by the UI with the same non-overlap rules. CSV exports append the watch-time seconds, compact duration, state, source and recorded-play columns.
 
 ## Requests And Protection
 

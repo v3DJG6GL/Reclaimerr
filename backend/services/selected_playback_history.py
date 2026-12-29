@@ -28,7 +28,79 @@ from backend.services.playback_history import (
     _history_identity_blocked,
     _identity_maps,
 )
-from backend.services.playback_selection import load_history_sources
+from backend.services.playback_selection import HistorySource, load_history_sources
+
+
+async def load_target_server_coverage(
+    db: AsyncSession,
+    sources: dict[int, HistorySource],
+    *,
+    ownership=None,
+) -> tuple[
+    dict[PlaybackTargetKey, set[int]],
+    dict[int, tuple[dict, dict, dict, dict]],
+]:
+    """Map each rule target to the media-server configs that can observe it.
+
+    Shared by rule snapshots and display summaries so both agree on multi-server
+    copies and supplemental identity matches. Returns the coverage map and the
+    per-server identity maps used to resolve retained events.
+    """
+
+    if ownership is None:
+        ownership = await load_media_identity_ownership(db)
+    versions: dict[int, list[int]] = defaultdict(list)
+    for version_id, movie_id in (
+        await db.execute(
+            select(MovieVersion.id, MovieVersion.movie_id)
+            .join(Movie)
+            .where(Movie.removed_at.is_(None))
+        )
+    ).all():
+        versions[movie_id].append(version_id)
+
+    coverage: dict[PlaybackTargetKey, set[int]] = defaultdict(set)
+    source_maps: dict[int, tuple[dict, dict, dict, dict]] = {}
+    for server_id, source in sources.items():
+        movies, episodes = await _identity_maps(
+            db, source.server_service, server_id, ownership=ownership
+        )
+        movie_targets = {
+            item: [
+                ("movie_version", version) for version in versions.get(identity[0], [])
+            ]
+            for item, identity in movies.items()
+        }
+        episode_targets = {
+            item: [
+                key
+                for identity in identities
+                for key in (
+                    ("episode", identity[0]),
+                    ("season", identity[1]),
+                    ("series", identity[2]),
+                )
+            ]
+            for item, identities in episodes.items()
+        }
+        stable_movies = {
+            identity[1]: movie_targets[item] for item, identity in movies.items()
+        }
+        stable_episodes = {
+            (identity[3], identity[4], identity[5]): episode_targets[item]
+            for item, identities in episodes.items()
+            for identity in identities
+        }
+        source_maps[server_id] = (
+            movie_targets,
+            episode_targets,
+            stable_movies,
+            stable_episodes,
+        )
+        for keys in [*movie_targets.values(), *episode_targets.values()]:
+            for key in keys:
+                coverage[key].add(server_id)
+    return coverage, source_maps
 
 
 def history_values(
@@ -133,49 +205,9 @@ async def load_selected_history_snapshot(
         query = query.where(Series.removed_at.is_(None))
         targets[scope].update((await db.scalars(query)).all())
 
-    coverage: dict[PlaybackTargetKey, set[int]] = defaultdict(set)
-    source_maps = {}
-    for server_id, source in sources.items():
-        movies, episodes = await _identity_maps(
-            db, source.server_service, server_id, ownership=ownership
-        )
-        movie_targets = {
-            item: [
-                ("movie_version", version) for version in versions.get(identity[0], [])
-            ]
-            for item, identity in movies.items()
-        }
-        episode_targets = {
-            item: [
-                key
-                for identity in identities
-                for key in (
-                    ("episode", identity[0]),
-                    ("season", identity[1]),
-                    ("series", identity[2]),
-                )
-            ]
-            for item, identities in episodes.items()
-        }
-        # Provider item ids may change after a library rebuild. Retained stable
-        # identities may resolve only against titles this same server contains.
-        stable_movies = {
-            identity[1]: movie_targets[item] for item, identity in movies.items()
-        }
-        stable_episodes = {
-            (identity[3], identity[4], identity[5]): episode_targets[item]
-            for item, identities in episodes.items()
-            for identity in identities
-        }
-        source_maps[server_id] = (
-            movie_targets,
-            episode_targets,
-            stable_movies,
-            stable_episodes,
-        )
-        for keys in [*movie_targets.values(), *episode_targets.values()]:
-            for key in keys:
-                coverage[key].add(server_id)
+    coverage, source_maps = await load_target_server_coverage(
+        db, sources, ownership=ownership
+    )
 
     healthy = {
         server_id

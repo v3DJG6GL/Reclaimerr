@@ -16,7 +16,8 @@
     "test:rule-condition-value": "node --test src/lib/components/settings/rules/rule-condition-value.test.js",
     "test:rule-field-search": "node --test src/lib/components/settings/rules/rule-field-search.test.js",
     "test:requester-watch-summary": "node --test src/lib/components/settings/rules/requester-watch-summary.test.js",
-    "test:login-background": "node --test tests/login-background.test.mjs"
+    "test:login-background": "node --test tests/login-background.test.mjs",
+    "test:watch-time": "node --test src/lib/utils/watch-time.test.js"
   },
   "devDependencies": {
     "@internationalized/date": "^3.12.4",

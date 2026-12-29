@@ -14,6 +14,8 @@
     loading?: boolean;
     error?: string;
     posterSize?: number;
+    watchTimeMode?: boolean;
+    maxWatchSeconds?: number;
     onRequestException?: (media: MediaItem) => void;
     onRequestDelete?: (media: MediaItem) => void;
     onViewDetails?: (media: MediaItem) => void;
@@ -26,6 +28,8 @@
     loading = false,
     error = "",
     posterSize = 150,
+    watchTimeMode = false,
+    maxWatchSeconds = 1,
     onRequestException,
     onRequestDelete,
     onViewDetails,
@@ -58,6 +62,8 @@
         <MediaCard
           {media}
           {mediaType}
+          {watchTimeMode}
+          {maxWatchSeconds}
           {onRequestException}
           {onRequestDelete}
           {onViewDetails}

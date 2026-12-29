@@ -2,6 +2,7 @@
   import { Button } from "$lib/components/ui/button/index.js";
   import SeasonMediaInfoWidget from "$lib/components/candidates/season-mediainfo.svelte";
   import OriginMetadata from "$lib/components/media/origin-metadata.svelte";
+  import CandidateWatchTime from "$lib/components/candidates/candidate-watch-time.svelte";
   import type { ReclaimCandidateEntry } from "$lib/types/shared";
   import { formatFileSize } from "$lib/utils/formatters";
   import X from "@lucide/svelte/icons/x";
@@ -48,6 +49,13 @@
         </Button>
       </div>
       <div class="max-h-[75vh] space-y-3 overflow-y-auto p-4">
+        <div class="rounded-md border border-border bg-muted/20 p-3">
+          <CandidateWatchTime
+            summary={entry.watch_time}
+            maxWatchSeconds={Math.max(1, entry.watch_time?.seconds ?? 1)}
+            viewCount={entry.media_view_count}
+          />
+        </div>
         <SeasonMediaInfoWidget {entry} {formatDate} />
         <OriginMetadata
           arrRefs={entry.arr_refs}

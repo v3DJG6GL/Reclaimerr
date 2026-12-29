@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Watch time** sorting and summaries for Movies, Series and Reclaim Candidates. Imported playback history supplies recorded seconds and sessions across all viewers; zero and unavailable are distinct, unavailable titles sort last in both directions, and the values never substitute media-server watch counts.
+- **Viewing record** in movie and series overviews with total watch time, server watch count, recorded sessions, last viewed, source freshness and a calibrated duration ruler. No-history titles explain the exact missing source while preserving native view count and last-viewed facts.
+- Watch-time columns in candidate CSV exports and `sort_by=watch_time` on the internal media/candidate endpoints.
+
 ## [0.6.33] - 2026-12-28
 
 ### Added
@@ -93,7 +101,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Series sync no longer attaches a Sonarr entry to a second show that shares a TMDB ID with another. A TMDB match is now rejected when both sides have a TVDB ID and they differ, and the TVDB lookup finds the right show.
-- Auto delete not wrapping correctly in some scenarios on the candidates page. 
+- Auto delete not wrapping correctly in some scenarios on the candidates page.
 
 ## [0.6.24] - 2026-12-10
 

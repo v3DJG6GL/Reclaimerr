@@ -20,6 +20,7 @@
   } from "$lib/types/shared";
   import MetadataSources from "$lib/components/media/metadata-sources.svelte";
   import OriginMetadata from "$lib/components/media/origin-metadata.svelte";
+  import ViewingRecord from "$lib/components/media/viewing-record.svelte";
   import { Permission } from "$lib/types/shared";
   import { formatFileSize, formatRuntime } from "$lib/utils/formatters";
   import { formatDateToLocaleString } from "$lib/utils/date";
@@ -119,6 +120,15 @@
   );
 
   const tmdbMediaType = $derived(mediaType === "series" ? "tv" : "movie");
+  const serviceTypes = $derived.by(() => {
+    if (!media) return [];
+    const refs = isSeries(media)
+      ? media.service_refs
+      : isMovie(media)
+        ? media.versions
+        : [];
+    return [...new Set(refs.map((ref) => ref.service))];
+  });
 </script>
 
 <Dialog.Root bind:open onOpenChange={(isOpen) => !isOpen && handleClose()}>
@@ -510,6 +520,13 @@
           </div>
 
           <div class="space-y-3 sm:space-y-4 flex-1 overflow-y-auto min-h-0">
+            <ViewingRecord
+              summary={media.watch_time}
+              viewCount={media.view_count}
+              lastViewedAt={media.last_viewed_at}
+              {serviceTypes}
+            />
+
             <!-- overview -->
             {#if media.overview}
               <div>
@@ -542,27 +559,11 @@
                     {libraryLabels(media).join(", ") || "Unknown"}
                   </span>
                 </div>
-                <div>
-                  <span class="text-muted-foreground">Watch Count:</span>
-                  <span class="text-foreground ml-2">
-                    {!media.last_viewed_at
-                      ? "Never watched"
-                      : `${media.view_count} views`}
-                  </span>
-                </div>
                 {#if isMovie(media) && media.tmdb_in_collection && media.tmdb_collection_name}
                   <div>
                     <span class="text-muted-foreground">Collection:</span>
                     <span class="text-foreground ml-2">
                       {media.tmdb_collection_name}
-                    </span>
-                  </div>
-                {/if}
-                {#if media.last_viewed_at}
-                  <div>
-                    <span class="text-muted-foreground">Last Viewed:</span>
-                    <span class="text-foreground ml-2">
-                      {formatDateToLocaleString(media.last_viewed_at)}
                     </span>
                   </div>
                 {/if}

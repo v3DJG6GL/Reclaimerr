@@ -15,8 +15,10 @@
   import CandidateVersionInfoDialog from "$lib/components/candidates/candidate-version-info-dialog.svelte";
   import CandidateFlatCard from "$lib/components/candidates/candidate-flat-card.svelte";
   import CandidateMatchDetails from "$lib/components/candidates/candidate-match-details.svelte";
+  import CandidateWatchTime from "$lib/components/candidates/candidate-watch-time.svelte";
   import {
     candidateMediaMetaFields,
+    mergeWatchTimeForEntries,
     candidateOriginMetadata,
     earliestAutoDeleteEntry,
     movieSummaryChips,
@@ -50,6 +52,7 @@
     moveEnabled: boolean;
     formatDate: (value: string) => string;
     groupTotalBytes: (row: MovieGroupRow) => number;
+    maxWatchSeconds?: number;
   }
 
   let {
@@ -71,6 +74,7 @@
     moveEnabled,
     formatDate,
     groupTotalBytes,
+    maxWatchSeconds = 1,
   }: Props = $props();
 
   let infoTarget = $state<ReclaimCandidateEntry | null>(null);
@@ -99,6 +103,7 @@
         {openSingleMove}
         {moveEnabled}
         {formatDate}
+        {maxWatchSeconds}
       >
         {#snippet summary()}
           {#each movieSummaryChips(entry) as chip}
@@ -121,6 +126,7 @@
         earliestAutoDeleteEntry(row.versions) ?? row.versions[0]}
       {@const groupWorstFailure = worstDeleteFailureEntry(row.versions)}
       {@const groupOrigin = candidateOriginMetadata(row.versions)}
+      {@const groupWatch = mergeWatchTimeForEntries(row.versions)}
       {@const groupMetaFields = candidateMediaMetaFields(
         {
           ...row.versions[0],
@@ -234,6 +240,27 @@
               </div>
             </div>
           </button>
+          <div
+            class="hidden w-[196px] shrink-0 border-l border-border/60 pl-5 md:block"
+            data-testid="candidate-group-watch-time"
+          >
+            <CandidateWatchTime
+              summary={groupWatch}
+              {maxWatchSeconds}
+              viewCount={row.versions[0]?.media_view_count}
+            />
+          </div>
+        </div>
+        <div
+          class="ml-7 md:hidden"
+          data-testid="candidate-group-watch-time-mobile"
+        >
+          <CandidateWatchTime
+            summary={groupWatch}
+            {maxWatchSeconds}
+            viewCount={row.versions[0]?.media_view_count}
+            compact
+          />
         </div>
         <OriginMetadata
           arrRefs={groupOrigin.arrRefs}
@@ -350,6 +377,14 @@
                     </div>
                   {/each}
 
+                  <div class="mt-2" data-testid="candidate-version-watch-time">
+                    <CandidateWatchTime
+                      summary={version.watch_time}
+                      {maxWatchSeconds}
+                      viewCount={version.media_view_count}
+                      compact
+                    />
+                  </div>
                   <CandidateMatchDetails entry={version} />
 
                   <div class="flex justify-end gap-2">

@@ -8,6 +8,7 @@
   import { candidateMediaMetaFields } from "$lib/components/candidates/view-utils";
   import OriginMetadata from "$lib/components/media/origin-metadata.svelte";
   import CandidateMatchDetails from "$lib/components/candidates/candidate-match-details.svelte";
+  import CandidateWatchTime from "$lib/components/candidates/candidate-watch-time.svelte";
 
   type PosterSize =
     "92" | "154" | "185" | "342" | "500" | "780" | "original" | number;
@@ -26,6 +27,7 @@
     summary: Snippet;
     posterSize?: PosterSize;
     tailWindElSize?: string;
+    maxWatchSeconds?: number;
   }
 
   let {
@@ -42,6 +44,7 @@
     summary,
     posterSize,
     tailWindElSize,
+    maxWatchSeconds = 1,
   }: Props = $props();
 
   const metaFields = $derived(candidateMediaMetaFields(entry, formatDate));
@@ -66,7 +69,7 @@
           {tailWindElSize}
           showMediaType={true}
         />
-        <div class="min-w-0">
+        <div class="min-w-0 flex-1">
           <div class="text-sm font-medium text-foreground">
             {entry.media_title}
             {#if entry.media_year}
@@ -107,8 +110,26 @@
           />
           <CandidateMatchDetails {entry} />
         </div>
+        <div
+          class="hidden w-[196px] shrink-0 border-l border-border/60 pl-5 md:block"
+          data-testid="candidate-watch-time"
+        >
+          <CandidateWatchTime
+            summary={entry.watch_time}
+            {maxWatchSeconds}
+            viewCount={entry.media_view_count}
+          />
+        </div>
       </div>
     </div>
+  </div>
+  <div class="md:hidden" data-testid="candidate-watch-time-mobile">
+    <CandidateWatchTime
+      summary={entry.watch_time}
+      {maxWatchSeconds}
+      viewCount={entry.media_view_count}
+      compact
+    />
   </div>
   <div class="flex justify-end gap-2">
     <CandidateActionButtons

@@ -4,7 +4,7 @@ from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -78,6 +78,8 @@ from backend.models.media import (
     SeasonWithStatus,
     SeriesServiceRefResponse,
     SeriesWithStatus,
+    WatchTimeCoverage,
+    WatchTimeSummary,
 )
 from backend.services.arr_readd import ReAddError, get_readd_options, readd_title
 from backend.services.media_origins import (
@@ -88,6 +90,15 @@ from backend.services.playback_history import (
     PlaybackTargetKey,
     PlaybackWatchers,
     load_playback_watchers,
+)
+from backend.services.watch_time import (
+    WatchTimeContext,
+    coverage_from_summaries,
+    load_watch_time_context,
+    load_watch_time_summaries,
+    merge_series_scope_summaries,
+    merge_watch_time_max,
+    watch_time_order_expression,
 )
 
 router = APIRouter(prefix="/api/media", tags=["media"])
@@ -336,6 +347,7 @@ _CANDIDATE_OPTIONAL_SORT_KEYS: dict[str, Callable[[CandidateDisplayGroup], Any]]
     "imdb_rating": lambda group: group.sort_imdb_rating,
     "year": lambda group: group.sort_year,
     "added_at": lambda group: group.sort_added_at,
+    "watch_time": lambda group: group.sort_watch_time_seconds,
 }
 
 
@@ -370,6 +382,62 @@ def _candidate_row_watch_fields(
         ensure_utc(added_at) if added_at is not None else None,
         ensure_utc(last_viewed_at) if last_viewed_at is not None else _NEVER_VIEWED,
         view_count or 0,
+    )
+
+
+def _candidate_target_keys(
+    *,
+    media_type: MediaType,
+    movie_version_id: int | None,
+    movie_id: int | None,
+    episode_id: int | None,
+    season_id: int | None,
+    series_id: int | None,
+    version_ids_by_movie: dict[int, list[int]],
+) -> list[PlaybackTargetKey]:
+    """Playback aggregate targets read by one candidate's scope."""
+
+    if media_type is MediaType.MOVIE:
+        if movie_version_id is not None:
+            return [("movie_version", movie_version_id)]
+        return [
+            ("movie_version", version_id)
+            for version_id in version_ids_by_movie.get(movie_id or -1, [])
+        ]
+    if episode_id is not None:
+        return [("episode", episode_id)]
+    if season_id is not None:
+        return [("season", season_id)]
+    if series_id is not None:
+        return [("series", series_id)]
+    return []
+
+
+def _routable_watchers(
+    keys: list[PlaybackTargetKey],
+    watchers_by_target: dict[PlaybackTargetKey, PlaybackWatchers],
+) -> CandidatePlaybackWatchers | None:
+    """Merge target watchers and shape the API response."""
+
+    merged = PlaybackWatchers()
+    for key in keys:
+        target_watchers = watchers_by_target.get(key)
+        if target_watchers is not None:
+            merged.merge_watchers(target_watchers)
+    if merged.user_count < 1:
+        return None
+    return CandidatePlaybackWatchers(
+        user_count=merged.user_count,
+        users=[
+            CandidatePlaybackWatcher(
+                name=user.name,
+                play_count=user.play_count,
+                last_activity_at=to_utc_isoformat(user.last_activity_at),
+            )
+            for user in merged.sorted_users()
+        ],
+        play_count=merged.play_count,
+        last_activity_at=to_utc_isoformat(merged.last_activity_at),
     )
 
 
@@ -408,7 +476,7 @@ async def _get_candidate_page_groups(
     sort_order: str,
     page: int,
     per_page: int,
-) -> tuple[int, list[CandidateDisplayGroup]]:
+) -> tuple[int, list[CandidateDisplayGroup], WatchTimeCoverage]:
     descriptor_query = (
         select(
             ReclaimCandidate.id.label("candidate_id"),
@@ -460,6 +528,60 @@ async def _get_candidate_page_groups(
         descriptor_query, media_type, search, rule_id
     )
     descriptor_rows = (await db.execute(descriptor_query)).all()
+
+    # Watch-time summaries are needed before grouping so "watch_time" sorts the
+    # complete candidate universe, not only one page. Load every target once.
+    descriptor_movie_ids = {
+        row.movie_id for row in descriptor_rows if row.movie_id is not None
+    }
+    version_ids_by_movie: dict[int, list[int]] = {}
+    if descriptor_movie_ids:
+        for version_id, movie_id in (
+            await db.execute(
+                select(MovieVersion.id, MovieVersion.movie_id).where(
+                    MovieVersion.movie_id.in_(descriptor_movie_ids)
+                )
+            )
+        ).all():
+            version_ids_by_movie.setdefault(movie_id or -1, []).append(version_id)
+    watch_target_keys_by_candidate: dict[int, list[PlaybackTargetKey]] = {}
+    watch_scope_by_candidate: dict[int, str] = {}
+    for row in descriptor_rows:
+        candidate_id = int(row.candidate_id)
+        watch_target_keys_by_candidate[candidate_id] = _candidate_target_keys(
+            media_type=row.media_type,
+            movie_version_id=row.movie_version_id,
+            movie_id=row.movie_id,
+            episode_id=row.episode_id,
+            season_id=row.season_id,
+            series_id=row.series_id,
+            version_ids_by_movie=version_ids_by_movie,
+        )
+        if row.media_type is MediaType.MOVIE:
+            watch_scope_by_candidate[candidate_id] = "movie_version"
+        else:
+            watch_scope_by_candidate[candidate_id] = (
+                "episode"
+                if row.episode_id is not None
+                else "season"
+                if row.season_id is not None
+                else "series"
+            )
+    watch_context = await load_watch_time_context(db)
+    watch_by_target = await load_watch_time_summaries(
+        db,
+        (key for keys in watch_target_keys_by_candidate.values() for key in keys),
+        context=watch_context,
+    )
+    watch_by_candidate: dict[int, WatchTimeSummary] = {
+        candidate_id: merge_watch_time_max(
+            [watch_by_target[key] for key in keys if key in watch_by_target]
+        )
+        for candidate_id, keys in watch_target_keys_by_candidate.items()
+    }
+    watch_season_by_candidate = {
+        int(row.candidate_id): row.season_id for row in descriptor_rows
+    }
 
     deletion_movie_delay_days = 14
     deletion_series_delay_days = 7
@@ -585,6 +707,29 @@ async def _get_candidate_page_groups(
         group.sort_view_count = max(group.sort_view_count, view_count)
 
     groups = list(groups_by_key.values())
+    for group in groups:
+        candidate_ids = group.candidate_ids
+        if group.group_kind == "movie_versions":
+            summary = merge_watch_time_max(
+                [watch_by_candidate[candidate_id] for candidate_id in candidate_ids]
+            )
+        elif group.group_kind == "series_seasons":
+            summary = merge_series_scope_summaries(
+                [
+                    (
+                        watch_scope_by_candidate[candidate_id],
+                        watch_season_by_candidate.get(candidate_id),
+                        watch_by_candidate[candidate_id],
+                    )
+                    for candidate_id in candidate_ids
+                ]
+            )
+        else:
+            summary = watch_by_candidate[candidate_ids[0]]
+        group.watch_time = summary
+        group.sort_watch_time_seconds = summary.seconds
+        group.sort_watch_time_reason = summary.unavailable_reason
+
     if sort_by == "auto_delete_eligible_at":
         active_groups = [group for group in groups if group.sort_deletion_active]
         inactive_groups = [group for group in groups if not group.sort_deletion_active]
@@ -656,7 +801,65 @@ async def _get_candidate_page_groups(
 
     total = len(groups)
     offset = (page - 1) * per_page
-    return total, groups[offset : offset + per_page]
+    return (
+        total,
+        groups[offset : offset + per_page],
+        coverage_from_summaries(
+            group.watch_time for group in groups if group.watch_time is not None
+        ),
+    )
+
+
+async def _movie_version_map(
+    db: AsyncSession, movie_ids: list[int]
+) -> dict[int, list[int]]:
+    versions_by_movie: dict[int, list[int]] = {}
+    if not movie_ids:
+        return versions_by_movie
+    for version_id, movie_id in (
+        await db.execute(
+            select(MovieVersion.id, MovieVersion.movie_id).where(
+                MovieVersion.movie_id.in_(movie_ids)
+            )
+        )
+    ).all():
+        if movie_id is not None:
+            versions_by_movie.setdefault(movie_id, []).append(version_id)
+    return versions_by_movie
+
+
+async def _movie_watch_payloads(
+    db: AsyncSession,
+    context: WatchTimeContext,
+    movie_ids: list[int],
+) -> dict[int, WatchTimeSummary]:
+    versions = await _movie_version_map(db, movie_ids)
+    targets: dict[int, list[PlaybackTargetKey]] = {
+        movie_id: [
+            ("movie_version", version_id) for version_id in versions.get(movie_id, [])
+        ]
+        for movie_id in movie_ids
+    }
+    all_targets = [key for keys in targets.values() for key in keys]
+    by_target = await load_watch_time_summaries(db, all_targets, context=context)
+    return {
+        movie_id: merge_watch_time_max(
+            [by_target[key] for key in keys if key in by_target]
+        )
+        for movie_id, keys in targets.items()
+    }
+
+
+async def _series_watch_payloads(
+    db: AsyncSession,
+    context: WatchTimeContext,
+    series_ids: list[int],
+) -> dict[int, WatchTimeSummary]:
+    targets = {series_id: ("series", series_id) for series_id in series_ids}
+    summaries = await load_watch_time_summaries(
+        db, list(targets.values()), context=context
+    )
+    return {series_id: summaries[key] for series_id, key in targets.items()}
 
 
 @router.get("/movies", response_model=PaginatedMediaResponse)
@@ -666,7 +869,8 @@ async def get_movies(
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=200),
     sort_by: str = Query(
-        "title", pattern="^(title|added_at|arr_added_at|size|vote_average|year)$"
+        "title",
+        pattern="^(title|added_at|arr_added_at|size|vote_average|year|watch_time)$",
     ),
     sort_order: str = Query("asc", pattern="^(asc|desc)$"),
     search: str | None = Query(None, max_length=200),
@@ -707,12 +911,25 @@ async def get_movies(
             ReclaimCandidate, ReclaimCandidate.movie_id == Movie.id
         ).distinct()
 
+    watch_context = await load_watch_time_context(db)
     # apply sorting
-    order_column = getattr(Movie, sort_by)
-    if sort_order == "desc":
-        query = query.order_by(order_column.desc())
+    if sort_by == "watch_time":
+        aggregate, join_key, watch_expr = watch_time_order_expression(
+            watch_context, MediaType.MOVIE
+        )
+        query = query.outerjoin(aggregate, join_key == Movie.id)
+        query = query.order_by(
+            case((watch_expr.is_(None), 1), else_=0),
+            watch_expr.desc() if sort_order == "desc" else watch_expr.asc(),
+            func.lower(Movie.title).asc(),
+            Movie.id.asc(),
+        )
     else:
-        query = query.order_by(order_column.asc())
+        order_column = getattr(Movie, sort_by)
+        if sort_order == "desc":
+            query = query.order_by(order_column.desc())
+        else:
+            query = query.order_by(order_column.asc())
 
     # get total count
     total = (await db.execute(count_query)).scalar_one()
@@ -727,6 +944,19 @@ async def get_movies(
 
     # fetch status information for all movies
     movie_ids = [m.id for m in movies]
+    watch_by_movie = await _movie_watch_payloads(db, watch_context, movie_ids)
+    coverage_query = select(Movie.id).where(Movie.removed_at.is_(None))
+    if search:
+        coverage_query = coverage_query.where(Movie.title.ilike(f"%{search}%"))
+    if candidates_only:
+        coverage_query = coverage_query.join(
+            ReclaimCandidate, ReclaimCandidate.movie_id == Movie.id
+        ).distinct()
+    coverage_movie_ids = list((await db.scalars(coverage_query)).all())
+    coverage_summaries = await _movie_watch_payloads(
+        db, watch_context, coverage_movie_ids
+    )
+    watch_time_coverage = coverage_from_summaries(coverage_summaries.values())
     origin_lookup = await load_media_origin_lookup(db, movie_ids=movie_ids)
     library_origins = await load_library_origins(db)
 
@@ -911,6 +1141,7 @@ async def get_movies(
             "tagline": movie.tagline,
             "last_viewed_at": to_utc_isoformat(movie.last_viewed_at),
             "view_count": movie.view_count,
+            "watch_time": watch_by_movie.get(movie.id),
             "status": status,
             "added_at": to_utc_isoformat(movie.added_at),
             "arr_added_at": to_utc_isoformat(movie.arr_added_at),
@@ -925,6 +1156,7 @@ async def get_movies(
         page=page,
         per_page=per_page,
         total_pages=total_pages,
+        watch_time_coverage=watch_time_coverage,
     )
 
 
@@ -935,7 +1167,8 @@ async def get_series(
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=200),
     sort_by: str = Query(
-        "title", pattern="^(title|added_at|arr_added_at|size|vote_average|year)$"
+        "title",
+        pattern="^(title|added_at|arr_added_at|size|vote_average|year|watch_time)$",
     ),
     sort_order: str = Query("asc", pattern="^(asc|desc)$"),
     search: str | None = Query(None, max_length=200),
@@ -976,12 +1209,25 @@ async def get_series(
             ReclaimCandidate, ReclaimCandidate.series_id == Series.id
         ).distinct()
 
+    watch_context = await load_watch_time_context(db)
     # apply sorting
-    order_column = getattr(Series, sort_by)
-    if sort_order == "desc":
-        query = query.order_by(order_column.desc())
+    if sort_by == "watch_time":
+        aggregate, join_key, watch_expr = watch_time_order_expression(
+            watch_context, MediaType.SERIES
+        )
+        query = query.outerjoin(aggregate, join_key == Series.id)
+        query = query.order_by(
+            case((watch_expr.is_(None), 1), else_=0),
+            watch_expr.desc() if sort_order == "desc" else watch_expr.asc(),
+            func.lower(Series.title).asc(),
+            Series.id.asc(),
+        )
     else:
-        query = query.order_by(order_column.asc())
+        order_column = getattr(Series, sort_by)
+        if sort_order == "desc":
+            query = query.order_by(order_column.desc())
+        else:
+            query = query.order_by(order_column.asc())
 
     # get total count
     total = (await db.execute(count_query)).scalar_one()
@@ -996,6 +1242,19 @@ async def get_series(
 
     # fetch status information for all series
     series_ids = [s.id for s in series_list]
+    watch_by_series = await _series_watch_payloads(db, watch_context, series_ids)
+    coverage_query = select(Series.id).where(Series.removed_at.is_(None))
+    if search:
+        coverage_query = coverage_query.where(Series.title.ilike(f"%{search}%"))
+    if candidates_only:
+        coverage_query = coverage_query.join(
+            ReclaimCandidate, ReclaimCandidate.series_id == Series.id
+        ).distinct()
+    coverage_series_ids = list((await db.scalars(coverage_query)).all())
+    coverage_summaries = await _series_watch_payloads(
+        db, watch_context, coverage_series_ids
+    )
+    watch_time_coverage = coverage_from_summaries(coverage_summaries.values())
     origin_lookup = await load_media_origin_lookup(db, series_ids=series_ids)
     library_origins = await load_library_origins(db)
 
@@ -1173,6 +1432,7 @@ async def get_series(
             "tagline": series.tagline,
             "last_viewed_at": to_utc_isoformat(series.last_viewed_at),
             "view_count": series.view_count,
+            "watch_time": watch_by_series.get(series.id),
             "has_hdr": series.has_hdr,
             "has_dolby_vision": series.has_dolby_vision,
             "max_video_width": series.max_video_width,
@@ -1199,6 +1459,7 @@ async def get_series(
         page=page,
         per_page=per_page,
         total_pages=total_pages,
+        watch_time_coverage=watch_time_coverage,
     )
 
 
@@ -1506,7 +1767,8 @@ async def get_series_episodes(
 
 _CANDIDATE_SORT_PATTERN = (
     "^(created_at|auto_delete_eligible_at|media_title|estimated_space_bytes"
-    "|tmdb_rating|imdb_rating|year|added_at|last_viewed_at|view_count)$"
+    "|tmdb_rating|imdb_rating|year|added_at|last_viewed_at|view_count"
+    "|watch_time)$"
 )
 
 
@@ -1674,7 +1936,7 @@ async def get_candidates(
     )
     base_query = _apply_candidate_filters(base_query, media_type, search, rule_id)
 
-    total, page_groups = await _get_candidate_page_groups(
+    total, page_groups, watch_time_coverage = await _get_candidate_page_groups(
         db,
         media_type=media_type,
         search=search,
@@ -1883,52 +2145,29 @@ async def get_candidates(
 
     # A whole-movie candidate covers every version, so it reads all of their
     # playback targets; everything else maps to exactly one target.
-    playback_targets_by_candidate: dict[int, list[PlaybackTargetKey]] = {}
-    for row in rows:
-        c = row.ReclaimCandidate
-        if c.media_type is MediaType.MOVIE:
-            if c.movie_version_id is not None:
-                keys = [("movie_version", c.movie_version_id)]
-            else:
-                keys = [
-                    ("movie_version", version_id)
-                    for version_id in version_ids_by_movie.get(c.movie_id or -1, [])
-                ]
-        elif c.episode_id is not None:
-            keys = [("episode", c.episode_id)]
-        elif c.season_id is not None:
-            keys = [("season", c.season_id)]
-        elif c.series_id is not None:
-            keys = [("series", c.series_id)]
-        else:
-            keys = []
-        playback_targets_by_candidate[c.id] = keys
-    watchers_by_target = await load_playback_watchers(
-        db,
-        (key for keys in playback_targets_by_candidate.values() for key in keys),
-    )
-
-    def _candidate_watchers(candidate_id: int) -> CandidatePlaybackWatchers | None:
-        merged = PlaybackWatchers()
-        for key in playback_targets_by_candidate.get(candidate_id, []):
-            target_watchers = watchers_by_target.get(key)
-            if target_watchers is not None:
-                merged.merge_watchers(target_watchers)
-        if merged.user_count < 1:
-            return None
-        return CandidatePlaybackWatchers(
-            user_count=merged.user_count,
-            users=[
-                CandidatePlaybackWatcher(
-                    name=user.name,
-                    play_count=user.play_count,
-                    last_activity_at=to_utc_isoformat(user.last_activity_at),
-                )
-                for user in merged.sorted_users()
-            ],
-            play_count=merged.play_count,
-            last_activity_at=to_utc_isoformat(merged.last_activity_at),
+    playback_targets_by_candidate: dict[int, list[PlaybackTargetKey]] = {
+        row.ReclaimCandidate.id: _candidate_target_keys(
+            media_type=row.ReclaimCandidate.media_type,
+            movie_version_id=row.ReclaimCandidate.movie_version_id,
+            movie_id=row.ReclaimCandidate.movie_id,
+            episode_id=row.ReclaimCandidate.episode_id,
+            season_id=row.ReclaimCandidate.season_id,
+            series_id=row.ReclaimCandidate.series_id,
+            version_ids_by_movie=version_ids_by_movie,
         )
+        for row in rows
+    }
+    all_target_keys = [
+        key for keys in playback_targets_by_candidate.values() for key in keys
+    ]
+    watchers_by_target = await load_playback_watchers(db, all_target_keys)
+    watch_by_target = await load_watch_time_summaries(db, all_target_keys)
+    watch_time_by_candidate = {
+        candidate_id: merge_watch_time_max(
+            [watch_by_target[key] for key in keys if key in watch_by_target]
+        )
+        for candidate_id, keys in playback_targets_by_candidate.items()
+    }
 
     from backend.services.scheduled_deletions import (
         active_schedules,
@@ -2216,7 +2455,11 @@ async def get_candidates(
                 media_arr_added_at=to_utc_isoformat(media_arr_added_at),
                 media_last_viewed_at=to_utc_isoformat(media_last_viewed_at),
                 media_view_count=media_view_count,
-                playback_watchers=_candidate_watchers(c.id),
+                watch_time=watch_time_by_candidate.get(c.id),
+                playback_watchers=_routable_watchers(
+                    playback_targets_by_candidate.get(c.id, []),
+                    watchers_by_target,
+                ),
                 arr_refs=origin_lookup.arr_refs(c.media_type, media_id),
                 arr_tags=origin_lookup.arr_tags(
                     c.media_type,
@@ -2334,6 +2577,7 @@ async def get_candidates(
         page=page,
         per_page=per_page,
         total_pages=total_pages,
+        watch_time_coverage=watch_time_coverage,
     )
 
 
@@ -2372,6 +2616,18 @@ def _candidate_scope_label(entry: CandidateEntry) -> str:
     if entry.media_type == MediaType.MOVIE.value:
         return "Version" if entry.movie_version_id is not None else "Movie"
     return "Series"
+
+
+def _format_csv_watch_time(summary: WatchTimeSummary | None) -> str:
+    if summary is None or summary.state == "unavailable":
+        reason = (summary.unavailable_reason if summary else None) or "unmapped"
+        return f"Not recorded ({reason.replace('_', ' ')})"
+    seconds = max(0, summary.seconds or 0)
+    if seconds <= 0:
+        return "0m"
+    minutes = round(seconds / 60)
+    hours, remainder = divmod(minutes, 60)
+    return f"{hours}h {remainder:02d}m" if hours else f"{remainder}m"
 
 
 @router.get("/candidates/export")
@@ -2422,6 +2678,11 @@ async def export_candidates(
             "Matched rules",
             "Flagged (UTC)",
             "Auto-delete (UTC)",
+            "Watch time (seconds)",
+            "Watch time (h:mm)",
+            "Watch time state",
+            "Watch time source",
+            "Recorded plays",
         ],
         (
             [
@@ -2437,6 +2698,17 @@ async def export_candidates(
                 csv_datetime(entry.created_at),
                 csv_datetime(entry.auto_delete_eligible_at)
                 if entry.auto_delete_is_active
+                else "",
+                entry.watch_time.seconds
+                if entry.watch_time and entry.watch_time.seconds is not None
+                else "",
+                _format_csv_watch_time(entry.watch_time),
+                entry.watch_time.state if entry.watch_time else "",
+                "; ".join(provider.label for provider in entry.watch_time.providers)
+                if entry.watch_time
+                else "",
+                entry.watch_time.recorded_plays
+                if entry.watch_time and entry.watch_time.recorded_plays is not None
                 else "",
             ]
             for entry in entries

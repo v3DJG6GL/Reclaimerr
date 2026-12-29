@@ -1,4 +1,5 @@
 import { formatFileSize, cleanResolutionString } from "$lib/utils/formatters";
+export { mergeWatchTimeForEntries } from "$lib/utils/watch-time";
 import { fileNameFromPath } from "$lib/utils/candidate-rules";
 import { MediaType } from "$lib/types/shared";
 import type {

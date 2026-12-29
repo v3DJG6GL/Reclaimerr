@@ -385,6 +385,66 @@ class SeerrRequesterResponse(BaseModel):
     requested_at: datetime | None = None
 
 
+WatchTimeState = Literal["recorded", "unplayed", "unavailable"]
+WatchTimeUnavailableReason = Literal[
+    "no_provider", "never_synced", "sync_failed", "unmapped"
+]
+
+
+class WatchTimeProvider(BaseModel):
+    """One selected history provider contributing to a watch-time summary."""
+
+    key: str
+    label: str
+    config_id: int
+    synced_at: str | None = None
+    stale: bool = False
+
+
+class WatchTimeSummary(BaseModel):
+    """Recorded playback duration for one display scope.
+
+    ``seconds`` is null only when recorded history cannot answer for the scope.
+    Zero is a measured "covered, unplayed" value. Native watch counts and this
+    imported-playback duration are separate facts and must not be substituted.
+    """
+
+    seconds: int | None = Field(default=None, ge=0)
+    recorded_plays: int | None = Field(default=None, ge=0)
+    state: WatchTimeState
+    unavailable_reason: WatchTimeUnavailableReason | None = None
+    providers: list[WatchTimeProvider] = Field(default_factory=list)
+    synced_at: str | None = None
+    stale: bool = False
+    sync_error: str | None = None
+
+
+class WatchTimeCoverage(BaseModel):
+    """Display-unit counts across the whole filtered result, before pagination."""
+
+    recorded: int = 0
+    unplayed: int = 0
+    unavailable: int = 0
+    unavailable_reasons: dict[str, int] = Field(default_factory=dict)
+
+
+class CandidatePlaybackWatcher(BaseModel):
+    name: str
+    # null when only the media server's own watched state names the user
+    play_count: int | None = None
+    last_activity_at: str | None = None
+
+
+class CandidatePlaybackWatchers(BaseModel):
+    """Named people a playback provider or media server saw watch an item."""
+
+    user_count: int
+    # Most plays first; shorter than user_count when some plays had no name.
+    users: list[CandidatePlaybackWatcher] = Field(default_factory=list)
+    play_count: int = 0
+    last_activity_at: str | None = None
+
+
 class MovieWithStatus(BaseModel):
     """Movie with all metadata and status information."""
 
@@ -448,6 +508,7 @@ class MovieWithStatus(BaseModel):
     # watch tracking
     last_viewed_at: str | None
     view_count: int
+    watch_time: WatchTimeSummary | None = None
 
     # status
     status: MediaStatusInfo
@@ -532,6 +593,7 @@ class SeriesWithStatus(BaseModel):
     # watch tracking
     last_viewed_at: str | None
     view_count: int
+    watch_time: WatchTimeSummary | None = None
     # aggregate media signals
     has_hdr: bool | None = None
     has_dolby_vision: bool | None = None
@@ -605,6 +667,7 @@ class PaginatedMediaResponse(BaseModel):
     page: int
     per_page: int
     total_pages: int
+    watch_time_coverage: WatchTimeCoverage | None = None
 
 
 @dataclass(slots=True)
@@ -623,6 +686,9 @@ class CandidateDisplayGroup:
     sort_added_at: datetime | None = None
     sort_last_viewed_at: datetime = datetime.min.replace(tzinfo=UTC)
     sort_view_count: int = 0
+    sort_watch_time_seconds: int | None = None
+    sort_watch_time_reason: str | None = None
+    watch_time: WatchTimeSummary | None = None
 
 
 class CandidateLibraryRef(BaseModel):
@@ -657,24 +723,6 @@ class CandidateReasonPart(BaseModel):
     season_label: str | None = None
     conditions: list[CandidateReasonCondition]
     text: str
-
-
-class CandidatePlaybackWatcher(BaseModel):
-    name: str
-    # null when only the media server's own watched state names the user
-    play_count: int | None = None
-    last_activity_at: str | None = None
-
-
-class CandidatePlaybackWatchers(BaseModel):
-    """Who a playback provider or media server saw play this candidate."""
-
-    user_count: int
-    # most plays first; can be shorter than `user_count` when some plays
-    # carried no username
-    users: list[CandidatePlaybackWatcher] = Field(default_factory=list)
-    play_count: int
-    last_activity_at: str | None = None
 
 
 class CandidateEntryBase(BaseModel):
@@ -720,6 +768,7 @@ class CandidateEntryBase(BaseModel):
     media_arr_added_at: str | None = None
     media_last_viewed_at: str | None = None
     media_view_count: int | None = None
+    watch_time: WatchTimeSummary | None = None
     playback_watchers: CandidatePlaybackWatchers | None = None
     arr_refs: list[ArrRefResponse] = Field(default_factory=list)
     arr_tags: list[str] = Field(default_factory=list)
@@ -884,6 +933,7 @@ class PaginatedCandidatesResponse(BaseModel):
     page: int
     per_page: int
     total_pages: int
+    watch_time_coverage: WatchTimeCoverage | None = None
 
 
 class CandidateRuleFilterOption(BaseModel):
